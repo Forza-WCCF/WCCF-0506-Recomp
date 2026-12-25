@@ -1,0 +1,74 @@
+From e63e376cc7e18790e1e79bd97fc61d513fec6177 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 01:39:20 +0100
+Subject: [PATCH] aot: match precompiled blocks on PR and SZ, not the rounding
+ mode
+
+The program clears FPSCR.RM after boot (sts fpscr; and #-4; lds fpscr) and the generator emits RM=1 blocks, so every lookup missed from then on and the whole game ran on the interpreter. RM changes no generated code: cvt_i2f_n and cvt_i2f_z have the same body and round in the host mode that lds fpscr sets.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/sh4/aot/aot_executor.cpp |  4 ++--
+ core/hw/sh4/aot/aot_runtime.h    |  4 ++++
+ tests/src/AotStaticTest.cpp      | 12 ++++++++++++
+ 3 files changed, 18 insertions(+), 2 deletions(-)
+
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+index aec9d208..f5a91ab7 100644
+--- a/core/hw/sh4/aot/aot_executor.cpp
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -377,7 +377,7 @@ private:
+ 		u32 lastSize = 0, h = 0;
+ 		for (const AotBlockEntry *e : s.versions)
+ 		{
+-			if (e->fpu != fpu)
++			if (!aot_fpu_compatible(e->fpu, fpu))
+ 				continue;
+ 			if (e->size != lastSize)
+ 			{
+@@ -400,7 +400,7 @@ private:
+ 		{
+ 			Slot& s = *sp;
+ 			const AotBlockEntry *e = s.cur;
+-			if (AOT_LIKELY(e != nullptr && e->fpu == fpu))
++			if (AOT_LIKELY(e != nullptr && aot_fpu_compatible(e->fpu, fpu)))
+ 			{
+ 				u32 gen = blockGen(pc, e->size);
+ 				if (AOT_LIKELY(gen != 0 && gen == s.gen))
+diff --git a/core/hw/sh4/aot/aot_runtime.h b/core/hw/sh4/aot/aot_runtime.h
+index 33068790..f22bf529 100644
+--- a/core/hw/sh4/aot/aot_runtime.h
++++ b/core/hw/sh4/aot/aot_runtime.h
+@@ -12,6 +12,10 @@ struct AotBlockEntry {
+ 	u32 size;	// guest code size in bytes
+ 	AotBlockFn fn;
+ };
++// Which blocks may run under a given FPSCR: PR and SZ change the decoded code, RM does not (cvt_i2f_n and
++// cvt_i2f_z have the same body and round in the host mode set from FPSCR). Keying on RM too sent every block
++// to the interpreter once the game cleared RM (a program that switches to round-to-nearest after boot).
++inline bool aot_fpu_compatible(u32 blockFpu, u32 fpscr) { return ((blockFpu ^ fpscr) & 0x00180000) == 0; }
+ extern const AotBlockEntry aot_blocks[];
+ extern const size_t aot_block_count;
+ // Blocks in use: linked in, or from the game module (see aot_module.cpp)
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+index ba6ab93d..3d7a3ec0 100644
+--- a/tests/src/AotStaticTest.cpp
++++ b/tests/src/AotStaticTest.cpp
+@@ -205,3 +205,15 @@ TEST(AotExecutorTest, InitSetsUpRamWithoutReset)
+ 	aot_ram_write_hook = nullptr;
+ 	emu.term();
+ }
++
++// The program clears FPSCR.RM after boot (sts fpscr; and #-4; lds fpscr) and the generator emits RM=1 blocks:
++// a block must still match when only RM differs, and must not when PR or SZ differ.
++TEST(AotExecutorTest, BlockKeyIgnoresRoundingMode)
++{
++	EXPECT_TRUE(aot_fpu_compatible(0x000001, 0x00040000));	// RM=1 block, RM=0 guest (DN set)
++	EXPECT_TRUE(aot_fpu_compatible(0x100001, 0x00140000));	// same with SZ=1
++	EXPECT_TRUE(aot_fpu_compatible(0x000001, 0x00040001));
++	EXPECT_FALSE(aot_fpu_compatible(0x000001, 0x00080000));	// PR=1
++	EXPECT_FALSE(aot_fpu_compatible(0x000001, 0x00100001));	// SZ=1
++	EXPECT_FALSE(aot_fpu_compatible(0x100001, 0x00000001));
++}
+-- 
+2.56.0.windows.2
+

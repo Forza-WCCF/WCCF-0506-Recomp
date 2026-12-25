@@ -1,0 +1,120 @@
+From a09b17ec6c28860df5c2ed7a979b078c7df15181 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:17:05 +0100
+Subject: [PATCH] fix(aot): a fallback rte takes its interrupt at the block
+ time
+
+The rte's delay slot ran inside the rte and charged its own cycles before UpdateINTC, so a fallback block recorded a later interrupt time than a generated block. No instruction charges inside a fallback block now; the block's cycles stay charged up front.
+---
+ core/hw/sh4/aot/aot_executor.cpp        |  8 ++++-
+ core/hw/sh4/interpr/sh4_interpreter.cpp |  3 +-
+ core/hw/sh4/sh4_interpreter.h           |  1 +
+ tests/src/AotStaticTest.cpp             | 39 +++++++++++++++++++++++++
+ 4 files changed, 49 insertions(+), 2 deletions(-)
+
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+index 5c669bf4..7bf0867e 100644
+--- a/core/hw/sh4/aot/aot_executor.cpp
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -460,11 +460,17 @@ private:
+ 	}
+ 
+ 	// Interpret the guest instructions of one block [vaddr, vaddr + size). The cycle counter stays at its entry
+-	// value, as in a generated block and the JIT (charged up front): a TMU read sees one time for the whole block.
++	// value, as in a generated block and the JIT (charged up front): a TMU read sees one time for the whole block,
++	// and an rte's interrupt check too (its delay slot runs inside the rte, before UpdateINTC).
+ 	void interpretBlock(u32 vaddr, u32 size, bool withTrace)
+ 	{
+ 		const u32 end = vaddr + size;
+ 		const int cc = ctx->cycle_counter;
++		struct Hold {
++			bool& h;
++			Hold(bool& h) : h(h) { h = true; }
++			~Hold() { h = false; }
++		} hold(holdCycles);
+ 		if (withTrace)
+ 			trace.clear();
+ 		for (int guard = 0; guard < 4096; guard++)
+diff --git a/core/hw/sh4/interpr/sh4_interpreter.cpp b/core/hw/sh4/interpr/sh4_interpreter.cpp
+index 3245324c..9e28df82 100644
+--- a/core/hw/sh4/interpr/sh4_interpreter.cpp
++++ b/core/hw/sh4/interpr/sh4_interpreter.cpp
+@@ -24,7 +24,8 @@ void Sh4Interpreter::ExecuteOpcode(u16 op)
+ 	if (ctx->sr.FD == 1 && OpDesc[op]->IsFloatingPoint())
+ 		throw SH4ThrownException(ctx->pc - 2, Sh4Ex_FpuDisabled);
+ 	OpPtr[op](ctx, op);
+-	sh4cycles.executeCycles(op);
++	if (!holdCycles)
++		sh4cycles.executeCycles(op);
+ }
+ 
+ u16 Sh4Interpreter::ReadNexOp()
+diff --git a/core/hw/sh4/sh4_interpreter.h b/core/hw/sh4/sh4_interpreter.h
+index 20126107..41030eda 100644
+--- a/core/hw/sh4/sh4_interpreter.h
++++ b/core/hw/sh4/sh4_interpreter.h
+@@ -27,6 +27,7 @@ protected:
+ protected:
+ 	void ExecuteOpcode(u16 op);
+ 	u16 ReadNexOp();
++	bool holdCycles = false;	// AOT fallback: the block's cycles are charged up front, no instruction charges its own
+ private:
+ 
+ 	Sh4Cycles sh4cycles{CPU_RATIO};
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+index 0a82d019..8a29634e 100644
+--- a/tests/src/AotStaticTest.cpp
++++ b/tests/src/AotStaticTest.cpp
+@@ -11,6 +11,7 @@
+ #include "hw/sh4/aot/aot_game.h"
+ #include "hw/sh4/aot/aot_runtime.h"
+ #include "hw/sh4/sh4_if.h"
++#include "hw/sh4/sh4_interpreter.h"
+ #include "hw/sh4/aot/aot_static.h"
+ #include "hw/sh4/aot/aot_switch.h"
+ #include "hw/sh4/dyna/blockmanager.h"
+@@ -365,3 +366,41 @@ TEST(AotExecutorTest, ProgramFallbacksSplitAtTheGameEntry)
+ 	aot_ram_write_hook = nullptr;
+ 	emu.term();
+ }
++
++// A fallback block ending in rte unmasks a pending interrupt inside the rte, after its delay slot ran. A generated
++// block takes it at the block's up-front time, so the fallback's delay slot must not charge its own cycles (it did,
++// and a trace recorded a later time than the module run). No instruction in a fallback block charges: the
++// interpreter's memory-op count, which only the per-instruction charge moves, stays put.
++TEST(AotExecutorTest, FallbackRteTakesTheInterruptAtTheBlockTime)
++{
++	emu.init(DC_PLATFORM_NAOMI);
++	Sh4Executor *ex = Get_Sh4AotExecutor();
++	ex->Init();
++	Sh4Context *ctx = &p_sh4rcb->cntx;
++	addrspace::write16(0x0C010000, 0x002B);	// rte
++	addrspace::write16(0x0C010002, 0x60F6);	// mov.l @r15+,r0
++	addrspace::write32(0x0C000100, 0x12345678);
++	SetMemoryHandlers();
++	interrupts_reset();
++	SetInterruptPend(sh4_IRL_13);	// level 2
++	ctx->sr.setFull(0x600000F0);	// MD, RB, IMASK 15: masked
++	UpdateSR();
++	ctx->ssr = 0x60000000;	// IMASK 0 after the rte
++	ctx->spc = 0x0C010100;
++	ctx->vbr = 0x0C000000;
++	ctx->r[15] = 0x0C000100;
++	ctx->pc = 0x0C010000;
++	ctx->cycle_counter = SH4_TIMESLICE;
++	const int memOps = static_cast<Sh4Interpreter *>(ex)->memOps();
++	aot_step(ex);
++	EXPECT_EQ(ctx->r[0], 0x12345678u);
++	EXPECT_EQ(ctx->pc, 0x0C000600u);	// taken inside the rte
++	EXPECT_EQ(ctx->spc, 0x0C010100u);
++	EXPECT_LT(ctx->cycle_counter, SH4_TIMESLICE);	// the block was charged up front
++	EXPECT_EQ(static_cast<Sh4Interpreter *>(ex)->memOps(), memOps);
++	ResetInterruptPend(sh4_IRL_13);
++	ex->Term();
++	delete ex;
++	aot_ram_write_hook = nullptr;
++	emu.term();
++}
+-- 
+2.56.0.windows.2
+

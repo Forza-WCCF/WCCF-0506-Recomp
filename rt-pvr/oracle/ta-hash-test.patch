@@ -1,0 +1,584 @@
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c1040a5a..efbc1c96 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -29,6 +29,7 @@ target_sources(${PROJECT_NAME} PRIVATE
+         src/Sh4InterpreterTest.cpp
+         src/AotStaticTest.cpp
+         src/SorterTest.cpp
++        src/TaHashTest.cpp
+         src/MmuTest.cpp
+         src/WinCEMmuTest.cpp
+         src/IniFileTest.cpp
+diff --git a/tests/src/TaHashTest.cpp b/tests/src/TaHashTest.cpp
+new file mode 100644
+index 00000000..b2b732a9
+--- /dev/null
++++ b/tests/src/TaHashTest.cpp
+@@ -0,0 +1,566 @@
++// SPDX-License-Identifier: GPL-2.0-or-later
++// Oracle for rt-pvr's context hash: the same hand-built TA streams, through Flycast's own parser
++// (core/hw/pvr/ta*.cpp, the files rt-pvr lifts), with the hash text from rt-pvr/include/rt_pvr.h.
++// Expected values were printed by rt-pvr/test/ta_test.cpp (9 cases, 189 checks, red on the stub,
++// 0 failed after the lift); a difference here means the lift and Flycast disagree.
++#include <gtest/gtest.h>
++
++#include "hw/pvr/ta.h"
++#include "hw/pvr/ta_ctx.h"
++#include "hw/pvr/Renderer_if.h"
++#include "hw/pvr/pvr_mem.h"
++#include "cfg/option.h"
++
++#include <cinttypes>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++constexpr uint32_t REG_TA_OL_BASE = 0x124;
++constexpr uint32_t REG_REGION_BASE = 0x2C;
++constexpr uint32_t REG_TA_GLOB_TILE_CLIP = 0x13C;
++constexpr uint32_t REG_FPU_PARAM_CFG = 0x7C;
++constexpr uint32_t REG_ISP_FEED_CFG = 0x98;
++constexpr uint32_t REG_SCALER_CTL = 0xF4;
++
++constexpr uint32_t REGION_TILE = 0x00100000;
++constexpr uint32_t OPB_PTR = 0x00100200;
++constexpr uint32_t CONTEXT_ADDR = 0x00200000;
++
++constexpr uint64_t FNV_BASIS = 0xCBF29CE484222325ull;
++constexpr uint64_t FNV_PRIME = 0x100000001B3ull;
++
++std::vector<u8> vramBuf;
++uint64_t streamHash;
++
++// The core's interrupt path reads the SH-4 context through p_sh4rcb (sh4_if.h: Sh4cntx); a bare
++// test has to provide it or the first end-of-list interrupt dereferences null.
++Sh4RCB sh4rcb;
++
++// Flycast's parser fetches textures through the renderer seam. rt-pvr's shim answers every request
++// with a placeholder (the pointer is not part of the hash), and so does this one: a non-null
++// pointer keeps the polygon's Texture bit set.
++class NullRenderer : public Renderer
++{
++public:
++	bool Init() override { return true; }
++	void Term() override {}
++	void Process(TA_context *) override {}
++	bool Render() override { return false; }
++	void RenderFramebuffer(const FramebufferInfo&) override {}
++	BaseTextureCacheData *GetTexture(TSP, TCW, int) override
++	{
++		return reinterpret_cast<BaseTextureCacheData *>(1);
++	}
++};
++
++NullRenderer nullRenderer;
++
++uint64_t fold(uint64_t h, const void *data, size_t size)
++{
++	const u8 *p = static_cast<const u8 *>(data);
++	for (size_t i = 0; i < size; i++)
++	{
++		h ^= p[i];
++		h *= FNV_PRIME;
++	}
++	return h;
++}
++
++uint64_t foldU8(uint64_t h, u8 v) { return fold(h, &v, sizeof v); }
++uint64_t foldU32(uint64_t h, u32 v) { return fold(h, &v, sizeof v); }
++
++uint64_t foldI32(uint64_t h, int32_t v)
++{
++	u32 bits;
++	std::memcpy(&bits, &v, sizeof bits);
++	return foldU32(h, bits);
++}
++
++uint64_t foldF32(uint64_t h, float v)
++{
++	u32 bits;
++	std::memcpy(&bits, &v, sizeof bits);
++	return foldU32(h, bits);
++}
++
++uint64_t hashPolyList(uint64_t h, const std::vector<PolyParam>& polys)
++{
++	h = foldU32(h, (u32)polys.size());
++	for (const PolyParam& pp : polys)
++	{
++		h = foldU32(h, pp.first);
++		h = foldU32(h, pp.count);
++		h = foldU32(h, pp.pcw.full);
++		h = foldU32(h, pp.tsp.full);
++		h = foldU32(h, pp.isp.full);
++		h = foldU32(h, pp.tcw.full);
++		h = foldU32(h, pp.tsp1.full);
++		h = foldU32(h, pp.tcw1.full);
++		h = foldU32(h, pp.tileclip);
++		h = foldF32(h, pp.zvZ);
++		h = foldI32(h, pp.mvMatrix);
++		h = foldI32(h, pp.normalMatrix);
++		h = foldI32(h, pp.projMatrix);
++		h = foldI32(h, pp.lightModel);
++		h = foldF32(h, pp.glossCoef[0]);
++		h = foldF32(h, pp.glossCoef[1]);
++		h = foldU8(h, pp.envMapping[0] ? 1 : 0);
++		h = foldU8(h, pp.envMapping[1] ? 1 : 0);
++		h = foldU8(h, pp.constantColor[0] ? 1 : 0);
++		h = foldU8(h, pp.constantColor[1] ? 1 : 0);
++	}
++	return h;
++}
++
++uint64_t hashModVolList(uint64_t h, const std::vector<ModifierVolumeParam>& mvps)
++{
++	h = foldU32(h, (u32)mvps.size());
++	for (const ModifierVolumeParam& mvp : mvps)
++	{
++		h = foldU32(h, mvp.first);
++		h = foldU32(h, mvp.count);
++		h = foldU32(h, mvp.isp.full);
++		h = foldU32(h, mvp.tileclip);
++		h = foldI32(h, mvp.mvMatrix);
++		h = foldI32(h, mvp.projMatrix);
++	}
++	return h;
++}
++
++uint64_t hashContext(const rend_context& rc)
++{
++	uint64_t h = FNV_BASIS;
++	h = hashPolyList(h, rc.global_param_op);
++	h = hashPolyList(h, rc.global_param_pt);
++	h = hashPolyList(h, rc.global_param_tr);
++	h = hashModVolList(h, rc.global_param_mvo);
++	h = hashModVolList(h, rc.global_param_mvo_tr);
++	h = foldU32(h, (u32)rc.verts.size());
++	for (const Vertex& v : rc.verts)
++	{
++		h = foldF32(h, v.x);
++		h = foldF32(h, v.y);
++		h = foldF32(h, v.z);
++		h = fold(h, v.col, sizeof v.col);
++		h = fold(h, v.spc, sizeof v.spc);
++		h = foldF32(h, v.u);
++		h = foldF32(h, v.v);
++		h = fold(h, v.col1, sizeof v.col1);
++		h = fold(h, v.spc1, sizeof v.spc1);
++		h = foldF32(h, v.u1);
++		h = foldF32(h, v.v1);
++		h = foldF32(h, v.nx);
++		h = foldF32(h, v.ny);
++		h = foldF32(h, v.nz);
++	}
++	h = foldU32(h, (u32)rc.idx.size());
++	for (u32 index : rc.idx)
++		h = foldU32(h, index);
++	h = foldU32(h, (u32)rc.modtrig.size());
++	for (const ModTriangle& tri : rc.modtrig)
++	{
++		h = foldF32(h, tri.x0);
++		h = foldF32(h, tri.y0);
++		h = foldF32(h, tri.z0);
++		h = foldF32(h, tri.x1);
++		h = foldF32(h, tri.y1);
++		h = foldF32(h, tri.z1);
++		h = foldF32(h, tri.x2);
++		h = foldF32(h, tri.y2);
++		h = foldF32(h, tri.z2);
++	}
++	return h;
++}
++
++void poke32(u32 addr, u32 value)
++{
++	std::memcpy(&vram[pvr_map32(addr)], &value, sizeof value);
++}
++
++void setReg(u32 offset, u32 value)
++{
++	std::memcpy(&pvr_regs[offset], &value, sizeof value);
++}
++
++void setup()
++{
++	static bool done = false;
++	if (done)
++		return;
++	done = true;
++
++	std::memset(&sh4rcb, 0, sizeof sh4rcb);
++	p_sh4rcb = &sh4rcb;
++	settings.platform.system = DC_PLATFORM_NAOMI;
++	settings.platform.vram_size = 8_MB;
++	settings.platform.vram_mask = 8_MB - 1;
++
++	vramBuf.assign(8_MB, 0);
++	vram.setRegion(vramBuf.data(), vramBuf.size());
++	poke32(REGION_TILE, 0);
++	poke32(REGION_TILE + 4, OPB_PTR);
++	poke32(REGION_TILE + 0x14, 1u << 2);
++	poke32(OPB_PTR, CONTEXT_ADDR);
++
++	std::memset(pvr_regs, 0, sizeof pvr_regs);
++	setReg(REG_TA_OL_BASE, CONTEXT_ADDR);
++	setReg(REG_REGION_BASE, REGION_TILE);
++	setReg(REG_TA_GLOB_TILE_CLIP, 0);
++	setReg(REG_FPU_PARAM_CFG, 0x0007DF77);
++	setReg(REG_ISP_FEED_CFG, 0x00402000);
++	setReg(REG_SCALER_CTL, 0x00000400);
++
++	// rt-pvr's shim values, so the parse flags match (cfg/option.h in rt-pvr).
++	config::RendererType = RenderType::OpenGL;
++	config::PerStripSorting = false;
++	config::RenderResolution = 480;
++	config::EmulateFramebuffer = false;
++	config::FixUpscaleBleedingEdge = true;
++
++	renderer = &nullRenderer;
++	ta_parse_init();
++	tactx_init();
++}
++
++struct alignas(32) Block
++{
++	u8 b[32];
++};
++
++Block makeBlock(const void *src, size_t size)
++{
++	Block k;
++	std::memset(k.b, 0, sizeof k.b);
++	if (size > sizeof k.b)
++		size = sizeof k.b;
++	std::memcpy(k.b, src, size);
++	return k;
++}
++
++void beginFrame()
++{
++	ta_vtx_ListInit(false);
++	streamHash = FNV_BASIS;
++}
++
++void send(Block k)
++{
++	streamHash = fold(streamHash, k.b, sizeof k.b);
++	ta_vtx_data(reinterpret_cast<const SQBuffer *>(&k), 1);
++}
++
++void endFrame(const char *name, uint64_t wantStream, uint64_t wantContext)
++{
++	u32 addresses[MAX_PASSES];
++	int count = getTAContextAddresses(addresses);
++	TA_context *ctx = nullptr;
++	if (count > 0)
++	{
++		ctx = tactx_Pop(addresses[0]);
++		if (ctx != nullptr)
++		{
++			TA_context *linked = ctx;
++			for (int i = 1; i < count; i++)
++			{
++				TA_context *next = tactx_Pop(addresses[i]);
++				if (next == nullptr)
++					continue;
++				linked->nextContext = next;
++				linked = next;
++			}
++		}
++	}
++	ASSERT_NE(ctx, nullptr) << name;
++
++	// rend_start_render's frame setup (Renderer_if.cpp:611-645), minus the renderer.
++	FillBGP(ctx);
++	ctx->rend.isRTT = (FB_W_SOF1 & 0x1000000) != 0;
++	ctx->rend.fb_W_SOF1 = FB_W_SOF1;
++	ctx->rend.fb_W_CTRL.full = FB_W_CTRL.full;
++	ctx->rend.globClip.x = (TA_GLOB_TILE_CLIP.tile_x_num + 1) * 32;
++	ctx->rend.globClip.y = (TA_GLOB_TILE_CLIP.tile_y_num + 1) * 32;
++	ctx->rend.scaler_ctl = SCALER_CTL;
++	ctx->rend.fbClip.origin.x = FB_X_CLIP.min;
++	ctx->rend.fbClip.origin.y = FB_Y_CLIP.min;
++	ctx->rend.fbClip.size.x = FB_X_CLIP.max - FB_X_CLIP.min + 1;
++	ctx->rend.fbClip.size.y = FB_Y_CLIP.max - FB_Y_CLIP.min + 1;
++	ctx->rend.fb_W_LINESTRIDE = FB_W_LINESTRIDE.stride;
++	ctx->rend.fog_clamp_min = FOG_CLAMP_MIN;
++	ctx->rend.fog_clamp_max = FOG_CLAMP_MAX;
++
++	ta_parse(ctx, true); // RtPvrConfig.prim_restart = 1 in ta_test
++
++	const u64 ctxHash = hashContext(ctx->rend);
++	std::printf("TaHash: %s stream=0x%016" PRIx64 " context=0x%016" PRIx64 "\n", name,
++			streamHash, ctxHash);
++	EXPECT_EQ(wantStream, streamHash) << name;
++	EXPECT_EQ(wantContext, ctxHash) << name;
++}
++
++// ---- streams: the same builders as rt-pvr/test/ta_test.cpp ----
++
++Block polyParam(u32 listType, bool texture, u32 colType, bool uv16, bool volume)
++{
++	TA_PolyParam0 pp;
++	std::memset(&pp, 0, sizeof pp);
++	pp.pcw.ParaType = ParamType_Polygon_or_Modifier_Volume;
++	pp.pcw.ListType = listType;
++	pp.pcw.Texture = texture ? 1 : 0;
++	pp.pcw.Col_Type = colType;
++	pp.pcw.UV_16bit = uv16 ? 1 : 0;
++	pp.pcw.Volume = volume ? 1 : 0;
++	pp.isp.full = 0x00000000;
++	pp.tsp.full = 0x12345678;
++	pp.tcw.full = 0x0000ABCD;
++	return makeBlock(&pp, sizeof pp);
++}
++
++Block endOfList(u32 listType)
++{
++	Ta_Dma d;
++	std::memset(&d, 0, sizeof d);
++	d.pcw.ParaType = ParamType_End_Of_List;
++	d.pcw.ListType = listType;
++	return makeBlock(&d, sizeof d);
++}
++
++Block userClip(u32 xmin, u32 ymin, u32 xmax, u32 ymax)
++{
++	Ta_Dma d;
++	std::memset(&d, 0, sizeof d);
++	d.pcw.ParaType = ParamType_User_Tile_Clip;
++	d.data_32[3] = xmin;
++	d.data_32[4] = ymin;
++	d.data_32[5] = xmax;
++	d.data_32[6] = ymax;
++	return makeBlock(&d, sizeof d);
++}
++
++Block vtx0(float x, float y, float z, u32 baseCol, bool endOfStrip = false)
++{
++	TA_VertexParam vp;
++	std::memset(&vp, 0, sizeof vp);
++	vp.pcw.ParaType = ParamType_Vertex_Parameter;
++	vp.pcw.EndOfStrip = endOfStrip ? 1 : 0;
++	vp.vtx0.xyz[0] = x;
++	vp.vtx0.xyz[1] = y;
++	vp.vtx0.xyz[2] = z;
++	vp.vtx0.BaseCol = baseCol;
++	return makeBlock(&vp, 32);
++}
++
++Block vtx3(float x, float y, float z, float u, float v, u32 baseCol, u32 offsCol,
++		bool endOfStrip = false)
++{
++	TA_VertexParam vp;
++	std::memset(&vp, 0, sizeof vp);
++	vp.pcw.ParaType = ParamType_Vertex_Parameter;
++	vp.pcw.EndOfStrip = endOfStrip ? 1 : 0;
++	vp.vtx3.xyz[0] = x;
++	vp.vtx3.xyz[1] = y;
++	vp.vtx3.xyz[2] = z;
++	vp.vtx3.u = u;
++	vp.vtx3.v = v;
++	vp.vtx3.BaseCol = baseCol;
++	vp.vtx3.OffsCol = offsCol;
++	return makeBlock(&vp, 32);
++}
++
++void vtx5(float x, float y, float z, float u, float v, float baseA, float baseR,
++		bool endOfStrip, Block out[2])
++{
++	TA_VertexParam vp;
++	std::memset(&vp, 0, sizeof vp);
++	vp.pcw.ParaType = ParamType_Vertex_Parameter;
++	vp.pcw.EndOfStrip = endOfStrip ? 1 : 0;
++	vp.vtx5A.xyz[0] = x;
++	vp.vtx5A.xyz[1] = y;
++	vp.vtx5A.xyz[2] = z;
++	vp.vtx5A.u = u;
++	vp.vtx5A.v = v;
++	vp.vtx5B.BaseA = baseA;
++	vp.vtx5B.BaseR = baseR;
++	vp.vtx5B.BaseG = 0.25f;
++	vp.vtx5B.BaseB = 0.0f;
++	out[0] = makeBlock(&vp, 32);
++	out[1] = makeBlock(reinterpret_cast<const u8 *>(&vp) + 32, 32);
++}
++
++Block spriteParam(u32 baseCol, u32 offsCol)
++{
++	TA_SpriteParam sp;
++	std::memset(&sp, 0, sizeof sp);
++	sp.pcw.ParaType = ParamType_Sprite;
++	sp.pcw.ListType = ListType_Opaque;
++	sp.BaseCol = baseCol;
++	sp.OffsCol = offsCol;
++	return makeBlock(&sp, sizeof sp);
++}
++
++void spriteVertex(Block out[2])
++{
++	TA_VertexParam vp;
++	std::memset(&vp, 0, sizeof vp);
++	vp.pcw.ParaType = ParamType_Vertex_Parameter;
++	vp.spr1A.x0 = -16.f;
++	vp.spr1A.y0 = -16.f;
++	vp.spr1A.z0 = 1.f;
++	vp.spr1A.x1 = 16.f;
++	vp.spr1A.y1 = -16.f;
++	vp.spr1A.z1 = 1.f;
++	vp.spr1A.x2 = -16.f;
++	vp.spr1B.y2 = 16.f;
++	vp.spr1B.z2 = 1.f;
++	vp.spr1B.x3 = 16.f;
++	vp.spr1B.y3 = 16.f;
++	vp.spr1B.v0 = 0x3F00;
++	vp.spr1B.u0 = 0x3F80;
++	vp.spr1B.u1 = 0x3F80;
++	vp.spr1B.v2 = 0x3F00;
++	out[0] = makeBlock(&vp, 32);
++	out[1] = makeBlock(reinterpret_cast<const u8 *>(&vp) + 32, 32);
++}
++
++Block modvolParam(bool volumeLast)
++{
++	TA_ModVolParam mv;
++	std::memset(&mv, 0, sizeof mv);
++	mv.pcw.ParaType = ParamType_Polygon_or_Modifier_Volume;
++	mv.pcw.ListType = ListType_Opaque_Modifier_Volume;
++	mv.pcw.Volume = volumeLast ? 1 : 0;
++	mv.isp.full = 0x00000000;
++	return makeBlock(&mv, sizeof mv);
++}
++
++void modvolVertex(Block out[2])
++{
++	TA_VertexParam vp;
++	std::memset(&vp, 0, sizeof vp);
++	vp.mvolA.pcw.ParaType = ParamType_Vertex_Parameter;
++	vp.mvolA.x0 = 0.f;
++	vp.mvolA.y0 = 0.f;
++	vp.mvolA.z0 = 0.5f;
++	vp.mvolA.x1 = 1.f;
++	vp.mvolA.y1 = 0.f;
++	vp.mvolA.z1 = 0.5f;
++	vp.mvolA.x2 = 0.f;
++	vp.mvolB.y2 = 1.f;
++	vp.mvolB.z2 = 0.5f;
++	out[0] = makeBlock(&vp, 32);
++	out[1] = makeBlock(reinterpret_cast<const u8 *>(&vp) + 32, 32);
++}
++
++} // namespace
++
++TEST(TaHash, OpaqueTriangle)
++{
++	setup();
++	beginFrame();
++	send(polyParam(ListType_Opaque, false, 0, false, false));
++	send(vtx0(1.f, 2.f, 3.f, 0xFF332211u));
++	send(vtx0(4.f, 5.f, 6.f, 0xFF665544u));
++	send(vtx0(7.f, 8.f, 9.f, 0xFF998877u, true));
++	send(endOfList(ListType_Opaque));
++	endFrame("opaque triangle", 0x9e8b8a4a038819c2ull, 0x353c7fbe4f24a487ull);
++}
++
++TEST(TaHash, TranslucentStrip)
++{
++	setup();
++	beginFrame();
++	send(polyParam(ListType_Translucent, true, 0, false, false));
++	send(vtx3(0.f, 0.f, 1.f, 0.25f, 0.5f, 0xFF102030u, 0x00000000u));
++	send(vtx3(1.f, 0.f, 1.f, 0.25f, 0.5f, 0xFF102030u, 0xFFFFFFFFu));
++	send(vtx3(0.f, 1.f, 1.f, 0.25f, 0.5f, 0xFF102030u, 0xFF000000u));
++	send(vtx3(1.f, 1.f, 1.f, 1.f, 1.f, 0xFF102030u, 0x00FFFFFFu, true));
++	send(endOfList(ListType_Translucent));
++	endFrame("translucent textured strip", 0x7f4d295ff33885c2ull, 0xea060f0b9e26d676ull);
++}
++
++TEST(TaHash, Sprite)
++{
++	setup();
++	beginFrame();
++	send(spriteParam(0xFF112233u, 0xFFFFFFFFu));
++	Block sv[2];
++	spriteVertex(sv);
++	send(sv[0]);
++	send(sv[1]);
++	send(endOfList(ListType_Opaque));
++	endFrame("sprite", 0xf4436245ed1769ddull, 0x9018cab5c234d054ull);
++}
++
++TEST(TaHash, Split64bVertex)
++{
++	setup();
++	beginFrame();
++	send(polyParam(ListType_Opaque, true, 1, false, false));
++	Block v[2];
++	vtx5(2.f, 3.f, 4.f, 0.5f, 0.75f, 1.f, 0.5f, true, v);
++	send(v[0]);
++	send(v[1]);
++	send(endOfList(ListType_Opaque));
++	endFrame("64-byte vertex split over two writes", 0x7405f95b13944697ull, 0x3ca6541657afe40eull);
++}
++
++TEST(TaHash, ModifierVolume)
++{
++	setup();
++	beginFrame();
++	send(modvolParam(true));
++	Block mv[2];
++	modvolVertex(mv);
++	send(mv[0]);
++	send(mv[1]);
++	send(endOfList(ListType_Opaque_Modifier_Volume));
++	endFrame("modifier volume", 0xbf5db1f827145598ull, 0x4681c91f5d8080e3ull);
++}
++
++TEST(TaHash, UserClip)
++{
++	setup();
++	beginFrame();
++	send(userClip(5, 6, 7, 8));
++	send(polyParam(ListType_Opaque, false, 0, false, false));
++	send(vtx0(1.f, 1.f, 1.f, 0xFFFFFFFFu, true));
++	send(endOfList(ListType_Opaque));
++	endFrame("user clip", 0x6c7be3d515779a9cull, 0xc13dd63e3f21ca7dull);
++}
++
++TEST(TaHash, TwoLists)
++{
++	setup();
++	beginFrame();
++	send(polyParam(ListType_Opaque, false, 0, false, false));
++	send(vtx0(1.f, 2.f, 3.f, 0xFFFFFFFFu));
++	send(vtx0(4.f, 5.f, 6.f, 0xFFFFFFFFu));
++	send(vtx0(7.f, 8.f, 9.f, 0xFFFFFFFFu, true));
++	send(endOfList(ListType_Opaque));
++	send(polyParam(ListType_Translucent, false, 0, false, false));
++	send(vtx0(1.f, 1.f, 1.f, 0xFFFFFFFFu));
++	send(vtx0(2.f, 2.f, 2.f, 0xFFFFFFFFu));
++	send(vtx0(3.f, 3.f, 3.f, 0xFFFFFFFFu, true));
++	send(endOfList(ListType_Translucent));
++	endFrame("two lists in one frame", 0x2c6ba8a1c41a2829ull, 0x6d34841a859cda96ull);
++}
++
++TEST(TaHash, CutStream)
++{
++	setup();
++	beginFrame();
++	send(polyParam(ListType_Opaque, true, 1, false, false));
++	Block v[2];
++	vtx5(5.f, 6.f, 7.f, 0.5f, 0.25f, 1.f, 1.f, false, v);
++	send(v[0]);
++	endFrame("stream cut mid-parameter frame 0", 0x942eb6a9682547d6ull, 0x410dd6628c8c96efull);
++
++	// The frame after the cut one, as in ta_test's case_cut_stream.
++	beginFrame();
++	send(polyParam(ListType_Opaque, false, 0, false, false));
++	send(vtx0(1.f, 2.f, 3.f, 0xFFFFFFFFu, true));
++	send(endOfList(ListType_Opaque));
++	endFrame("stream cut mid-parameter frame 1", 0x266bea50fab442c8ull, 0xea0258cf3a48180dull);
++}

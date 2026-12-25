@@ -1,0 +1,26 @@
+From 5cb0909d33c296e4873a8c216394fa1edb0d444a Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:21:18 +0100
+Subject: [PATCH] fix(pvr): log a VNBA_TA_HASH file that cannot be opened
+
+A failed fopen turned the hash off with no message; it now logs one error line.
+---
+ core/hw/pvr/pvr_mem.cpp | 2 ++
+ 1 file changed, 2 insertions(+)
+
+diff --git a/core/hw/pvr/pvr_mem.cpp b/core/hw/pvr/pvr_mem.cpp
+index 1f5fff8f..c904f08f 100644
+--- a/core/hw/pvr/pvr_mem.cpp
++++ b/core/hw/pvr/pvr_mem.cpp
+@@ -254,6 +254,8 @@ void ta_hash_open(const char *path)
+ 	if (taHashFile != nullptr)
+ 		fclose(taHashFile);
+ 	taHashFile = path != nullptr ? fopen(path, "w") : nullptr;
++	if (path != nullptr && taHashFile == nullptr)
++		ERROR_LOG(PVR, "VNBA_TA_HASH: cannot open %s, no TA hash written", path);
+ 	taHashState = taHashFile != nullptr ? 2 : 1;
+ 	taHash = 14695981039346656037ull;
+ 	taHashBytes = taHashFrame = 0;
+-- 
+2.56.0.windows.2
+

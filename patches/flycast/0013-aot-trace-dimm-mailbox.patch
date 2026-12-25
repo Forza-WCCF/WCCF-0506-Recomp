@@ -1,0 +1,109 @@
+From c4f605414d579e616900b2c4e3cb7272179a4b6a Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 02:19:32 +0100
+Subject: [PATCH] fix(aot): trace the DIMM-board mailbox and aborted-DMA RAM
+ writes
+
+NetDimm and GDCartridge write the 0c01fc00-0c01fd3f mailbox with addrspace writes at startup and on test requests, and an aborted GD DMA zero-fills RAM the same way; none went through aot_trace_ram, so the replay kept stale RAM there. Each now records an M event.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/naomi/gdcartridge.cpp | 4 ++++
+ core/hw/naomi/naomi.cpp       | 2 ++
+ core/hw/naomi/netdimm.cpp     | 4 ++++
+ core/hw/sh4/aot/aot_trace.h   | 2 ++
+ 4 files changed, 12 insertions(+)
+
+diff --git a/core/hw/naomi/gdcartridge.cpp b/core/hw/naomi/gdcartridge.cpp
+index 67a9240b..218e961b 100644
+--- a/core/hw/naomi/gdcartridge.cpp
++++ b/core/hw/naomi/gdcartridge.cpp
+@@ -18,6 +18,7 @@
+ #include "hw/holly/sb.h"
+ #include "hw/holly/holly_intc.h"
+ #include "hw/mem/addrspace.h"
++#include "hw/sh4/aot/aot_trace.h"
+ #include "serialize.h"
+ #include "hw/sh4/sh4_sched.h"
+ #include "naomi.h"
+@@ -829,6 +830,7 @@ void GDCartridge::systemCmd(int cmd)
+ 			addrspace::write32(0xc01fc48, *serial++);
+ 			addrspace::write32(0xc01fc4c, *serial++);
+ 		}
++		aot_trace_dimm_mailbox();
+ 		// SET_BASE_ADDRESS(0c000000, 0)
+ 		dimm_command = 0x8600;
+ 		dimm_offsetl = 0;
+@@ -912,6 +914,8 @@ int GDCartridge::schedCallback()
+ 		addrspace::write32(0xc01fc0c, 0x03170100);
+ 		INFO_LOG(NAOMI, "TEST REQUEST %x", testRequest);
+ 	}
++	if (testRequest != 0)
++		aot_trace_dimm_mailbox();
+ 
+ 	return SH4_MAIN_CLOCK;
+ }
+diff --git a/core/hw/naomi/naomi.cpp b/core/hw/naomi/naomi.cpp
+index 13478ee7..f9fe741b 100644
+--- a/core/hw/naomi/naomi.cpp
++++ b/core/hw/naomi/naomi.cpp
+@@ -17,6 +17,7 @@
+ #include "types.h"
+ #include "hw/holly/sb.h"
+ #include "hw/sh4/sh4_mem.h"
++#include "hw/sh4/aot/aot_trace.h"
+ #include "hw/holly/holly_intc.h"
+ #include "hw/sh4/sh4_sched.h"
+ #include "hw/hwreg.h"
+@@ -132,6 +133,7 @@ static int naomiDmaSched(int tag, int sch_cycl, int jitter, void *arg)
+ 				INFO_LOG(NAOMI, "Aborted DMA transfer. Read past end of cart?");
+ 				for (u32 i = 0; i < len; i += 8, start += 8)
+ 					addrspace::write64(start, 0);
++				aot_trace_ram(start - ((len + 7) & ~7u), (len + 7) & ~7u);
+ 			}
+ 			break;
+ 		}
+diff --git a/core/hw/naomi/netdimm.cpp b/core/hw/naomi/netdimm.cpp
+index f15e3f5e..c2916297 100644
+--- a/core/hw/naomi/netdimm.cpp
++++ b/core/hw/naomi/netdimm.cpp
+@@ -22,6 +22,7 @@
+ #include "hw/holly/sb.h"
+ #include "hw/sh4/sh4_sched.h"
+ #include "hw/mem/addrspace.h"
++#include "hw/sh4/aot/aot_trace.h"
+ #include "network/net_platform.h"
+ #include "serialize.h"
+ #include "naomi_roms.h"
+@@ -850,6 +851,8 @@ int NetDimm::schedCallback()
+ 		addrspace::write32(0xc01fc0c, 0x03170100);
+ 		INFO_LOG(NAOMI, "TEST REQUEST %x", testRequest);
+ 	}
++	if (testRequest != 0)
++		aot_trace_dimm_mailbox();
+ 
+ 	return SH4_MAIN_CLOCK;
+ }
+@@ -912,6 +915,7 @@ void NetDimm::systemCmd(int cmd)
+ 		addrspace::write32(0xc01fc8c, 0);	// ?
+ 		addrspace::write32(0xc01fc90, 0);	// ?
+ 		addrspace::write32(0xc01fc94, 0);	// ?
++		aot_trace_dimm_mailbox();
+ 		// SET_BASE_ADDRESS(0c000000, 0)
+ 		dimm_command = 0x8600;
+ 		dimm_offsetl = 0;
+diff --git a/core/hw/sh4/aot/aot_trace.h b/core/hw/sh4/aot/aot_trace.h
+index e0f40ac8..e58909f3 100644
+--- a/core/hw/sh4/aot/aot_trace.h
++++ b/core/hw/sh4/aot/aot_trace.h
+@@ -17,6 +17,8 @@ bool aot_trace_enabled();
+ void aot_trace_wrap_handlers();	// end of SetMemoryHandlers
+ void aot_trace_wrap_sq();	// end of setSqwHandler
+ void aot_trace_ram(u32 dst, u32 size);	// a device wrote guest RAM
++// NetDIMM / DIMM-board mailbox 0c01fc00-0c01fd3f: the board firmware stand-in pokes it with addrspace writes
++inline void aot_trace_dimm_mailbox() { aot_trace_ram(0x0C01FC00, 0x140); }
+ void aot_trace_interrupt(u16 intEvn);	// UpdateINTC takes an interrupt
+ void aot_trace_slice(u64 slice, u32 digest);	// UpdateSystem_INTC entry, before the digest step
+ size_t aot_trace_tick_begin(u64 slice);	// around the scheduler tick of a slice end
+-- 
+2.56.0.windows.2
+

@@ -1,0 +1,94 @@
+From ffc1bfcaa8f1d8e6bbcd981120edd91d27ae15bc Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 22:21:12 +0100
+Subject: [PATCH] fix(pvr): any STARTRENDER write ends a TA hash frame
+
+Flycast renders on every 4-byte STARTRENDER write whatever the value, so the hash frame ends there too, as rt does. The comment says to compare two hash files by slice (frame= counts per process) and the test names the VRAM write path it uses. Test: a write of 0 closes a frame.
+---
+ core/hw/pvr/pvr_mem.cpp  |  5 +++--
+ core/hw/pvr/pvr_regs.cpp |  3 +--
+ tests/src/TaHashTest.cpp | 27 ++++++++++++++++++++++++++-
+ 3 files changed, 30 insertions(+), 5 deletions(-)
+
+diff --git a/core/hw/pvr/pvr_mem.cpp b/core/hw/pvr/pvr_mem.cpp
+index 98684cc5..1f5fff8f 100644
+--- a/core/hw/pvr/pvr_mem.cpp
++++ b/core/hw/pvr/pvr_mem.cpp
+@@ -242,8 +242,9 @@ template void pvr_write32p<u32, false>(u32 addr, u32 data);
+ template void pvr_write32p<u32, true>(u32 addr, u32 data);
+ 
+ // VNBA_TA_HASH=<file>: FNV-1a 64 over the TA poly input (store-queue bursts
+-// and ch2-DMA payloads, in arrival order) between writes of 1 to STARTRENDER, one line per such write:
+-// "<slice> ta frame=<n> bytes=<count> fnv=<16 hex>". rt writes the same line; change both together. Reads only.
++// and ch2-DMA payloads, in arrival order) between writes to STARTRENDER (any value: the 4-byte writes sb_mem passes
++// to pvr_WriteReg), one line per write: "<slice> ta frame=<n> bytes=<count> fnv=<16 hex>". rt writes the same line;
++// change both together. Compare two files by slice: frame= counts from each process's first STARTRENDER. Reads only.
+ static FILE *taHashFile;
+ static int taHashState;	// 0 = env not read yet, 1 = off, 2 = on
+ static u64 taHash = 14695981039346656037ull, taHashBytes, taHashFrame;
+diff --git a/core/hw/pvr/pvr_regs.cpp b/core/hw/pvr/pvr_regs.cpp
+index 098396a0..08dbc9f5 100644
+--- a/core/hw/pvr/pvr_regs.cpp
++++ b/core/hw/pvr/pvr_regs.cpp
+@@ -129,8 +129,7 @@ void pvr_WriteReg(u32 paddr,u32 data)
+ 		return; // read only
+ 
+ 	case STARTRENDER_addr:
+-		if (data == 1)
+-			ta_hash_startrender();
++		ta_hash_startrender();
+ 		rend_start_render();
+ 		YUV_start();
+ 		return;
+diff --git a/tests/src/TaHashTest.cpp b/tests/src/TaHashTest.cpp
+index 1b74cea0..9c429340 100644
+--- a/tests/src/TaHashTest.cpp
++++ b/tests/src/TaHashTest.cpp
+@@ -4,6 +4,7 @@
+ #include "emulator.h"
+ #include "hw/holly/sb.h"
+ #include "hw/pvr/pvr_mem.h"
++#include "hw/pvr/pvr_regs.h"
+ #include "hw/sh4/modules/dmac.h"
+ #include "hw/sh4/sh4_core.h"
+ #include "hw/sh4/sh4_mem.h"
+@@ -32,7 +33,7 @@ TEST(TaHashTest, StoreQueueAndDmaBytesFoldIntoOneLinePerStartRender)
+ 
+ 	SQBuffer sq[2] = { pattern(0), pattern(9) };
+ 	TAWriteSQ(0x10000000, sq);	// TA poly through the store queue: sq[0]
+-	TAWriteSQ(0x11000020, sq);	// direct texture path: not TA input
++	TAWriteSQ(0x11000020, sq);	// VRAM write path (bit 24): not TA input
+ 
+ 	SQBuffer dma[2] = { pattern(1), pattern(2) };
+ 	memcpy(GetMemPtr(0x0C001000, sizeof(dma)), dma, sizeof(dma));
+@@ -60,3 +61,27 @@ TEST(TaHashTest, StoreQueueAndDmaBytesFoldIntoOneLinePerStartRender)
+ 	std::filesystem::remove(path);
+ 	emu.term();
+ }
++
++// Flycast renders on any 4-byte write to STARTRENDER (sb_mem.cpp passes only sz == 4 to pvr_WriteReg), so a frame
++// ends on any value; rt closes its frames the same way.
++TEST(TaHashTest, AnyStartRenderWriteClosesAFrame)
++{
++	emu.init(DC_PLATFORM_NAOMI);
++	const std::string path = (std::filesystem::temp_directory_path() / "flycast-ta-hash-test0.txt").string();
++	ta_hash_open(path.c_str());
++	const u64 slice = sh4_slice_count();
++	pvr_WriteReg(0x005F8014, 0);
++	pvr_WriteReg(0x005F8014, 1);
++	ta_hash_open(nullptr);
++
++	std::ifstream f(path);
++	std::string l0, l1;
++	std::getline(f, l0);
++	std::getline(f, l1);
++	const std::string s = std::to_string(slice);
++	EXPECT_EQ(l0, s + " ta frame=0 bytes=0 fnv=cbf29ce484222325");
++	EXPECT_EQ(l1, s + " ta frame=1 bytes=0 fnv=cbf29ce484222325");
++	f.close();
++	std::filesystem::remove(path);
++	emu.term();
++}
+-- 
+2.56.0.windows.2
+

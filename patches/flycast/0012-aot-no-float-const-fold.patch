@@ -1,0 +1,89 @@
+From 7d755b4ac84c1b30238866d82d6236edee930464 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 02:19:32 +0100
+Subject: [PATCH] fix(aot): do not fold float ops on constants when generating
+ AOT code
+
+AOT blocks match on PR and SZ only and run under the guest's FPSCR.RM/DN through the host MXCSR; a float op folded at generation time used the generator's host mode instead. No constants go into float ops that round or flush denormals while aot_dump_enabled(); the backends see registers as usual. Test AotGeneratorTest.FloatOpsOnConstantsAreNotFolded.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/sh4/dyna/ssa.cpp    | 18 ++++++++++++++++++
+ tests/src/AotStaticTest.cpp | 23 +++++++++++++++++++++++
+ 2 files changed, 41 insertions(+)
+
+diff --git a/core/hw/sh4/dyna/ssa.cpp b/core/hw/sh4/dyna/ssa.cpp
+index 4e2d41cc..d323db21 100644
+--- a/core/hw/sh4/dyna/ssa.cpp
++++ b/core/hw/sh4/dyna/ssa.cpp
+@@ -423,12 +423,30 @@ bool SSAOptimizer::ExecuteConstOp(shil_opcode* op)
+ 	}
+ }
+ 
++static bool hostFloatOp(shilop op)
++{
++	switch (op)
++	{
++	case shop_fadd: case shop_fsub: case shop_fmul: case shop_fdiv: case shop_fmac:
++	case shop_fsqrt: case shop_fsrra: case shop_cvt_i2f_n: case shop_cvt_i2f_z: case shop_cvt_f2i_t:
++	case shop_fseteq: case shop_fsetgt:
++		return true;
++	default:
++		return false;
++	}
++}
++
+ void SSAOptimizer::ConstPropPass()
+ {
+ 	for (opnum = 0; opnum < (int)block->oplist.size(); opnum++)
+ 	{
+ 		shil_opcode& op = block->oplist[opnum];
+ 
++		// AOT code runs under the guest's FPSCR.RM/DN (host MXCSR), which the block key does not fix:
++		// no constants into float ops that round or flush denormals, so none is folded in the generator's mode.
++		if (aot_dump_enabled() && hostFloatOp(op.op))
++			continue;
++
+ 		// TODO do shop_sub and others
+ 		if (op.op != shop_setab && op.op != shop_setae && op.op != shop_setgt && op.op != shop_setge && op.op != shop_sub && op.op != shop_fsetgt
+ 				 && op.op != shop_fseteq && op.op != shop_fdiv && op.op != shop_fsub && op.op != shop_fmac)
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+index 3d7a3ec0..d4a572ce 100644
+--- a/tests/src/AotStaticTest.cpp
++++ b/tests/src/AotStaticTest.cpp
+@@ -9,6 +9,8 @@
+ #include "hw/sh4/sh4_if.h"
+ #include "hw/sh4/aot/aot_static.h"
+ #include "hw/sh4/aot/aot_switch.h"
++#include "hw/sh4/dyna/blockmanager.h"
++#include "hw/sh4/dyna/shil.h"
+ #include <cstdio>
+ #include <cstdlib>
+ #include <filesystem>
+@@ -217,3 +219,24 @@ TEST(AotExecutorTest, BlockKeyIgnoresRoundingMode)
+ 	EXPECT_FALSE(aot_fpu_compatible(0x000001, 0x00100001));	// SZ=1
+ 	EXPECT_FALSE(aot_fpu_compatible(0x100001, 0x00000001));
+ }
++
++bool aot_dump_enabled();
++
++// AOT blocks run under the guest's FPSCR.RM/DN, which the block key ignores: the generator must not fold a float
++// op on constants in its own host mode. fldi1 fr0; fldi1 fr1; fadd fr1,fr0; rts; nop keeps its fadd.
++TEST(AotGeneratorTest, FloatOpsOnConstantsAreNotFolded)
++{
++	setEnv("VNBA_AOT", "1");	// decode only, and turns on aot_dump_enabled()
++	emu.init(DC_PLATFORM_NAOMI);
++	ASSERT_TRUE(aot_dump_enabled()) << "an earlier test decoded a block without VNBA_AOT";
++	const u16 code[] = { 0xF09D, 0xF19D, 0xF010, 0x000B, 0x0009 };
++	memcpy(&mem_b[BASE & RAM_MASK], code, sizeof(code));
++	RuntimeBlockInfo blk;
++	fpscr_t fpu{};
++	ASSERT_TRUE(blk.Setup(BASE, fpu));
++	bool fadd = false;
++	for (const shil_opcode& op : blk.oplist)
++		fadd |= op.op == shop_fadd;
++	EXPECT_TRUE(fadd);
++	emu.term();
++}
+-- 
+2.56.0.windows.2
+

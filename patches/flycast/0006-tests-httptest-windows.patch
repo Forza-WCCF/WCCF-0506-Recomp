@@ -1,0 +1,36 @@
+From 31d185f7f2803c3afe1fd96d06c0559e6775c297 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:48:47 +0100
+Subject: [PATCH] tests: build HttpTest only where curl is available
+
+Windows builds use WinINet and have no curl/curl.h, so the MSVC test build failed on it.
+---
+ tests/CMakeLists.txt | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index d83af825..b422f1b3 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -15,6 +15,10 @@ if(APPLE)
+ endif()
+         
+ target_include_directories(${PROJECT_NAME} PUBLIC inc)
++# HttpTest includes curl/curl.h, which Windows builds do not have (the core uses WinINet there)
++if(NOT WIN32)
++    target_sources(${PROJECT_NAME} PRIVATE src/HttpTest.cpp)
++endif()
+ target_sources(${PROJECT_NAME} PRIVATE
+         src/CheatManagerTest.cpp
+         src/ConfigFileTest.cpp
+@@ -26,7 +30,6 @@ target_sources(${PROJECT_NAME} PRIVATE
+         src/SorterTest.cpp
+         src/MmuTest.cpp
+         src/WinCEMmuTest.cpp
+-        src/HttpTest.cpp
+         src/IniFileTest.cpp
+         src/hw/modem/v42Test.cpp
+         src/hw/modem/v42bisTest.cpp
+-- 
+2.56.0.windows.2
+

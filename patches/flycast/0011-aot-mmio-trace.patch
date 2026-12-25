@@ -1,0 +1,545 @@
+From d84ad045d42a4416a9ccfaedb0755969cdcd6b9f Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:10:20 +0100
+Subject: [PATCH] aot: MMIO and interrupt trace for replay outside Flycast
+
+VNBA_TRACE=<file> writes a snapshot (Sh4Context, RAM, boot ROM) at a slice end, then every CPU access outside RAM and the boot ROM (interpreter handlers, game module host API, store queues), device writes to RAM, scheduler changes and taken interrupts in CPU order, for rt-core's replay mode. VNBA_TRACE_START and VNBA_TRACE_SLICES pick the window. Oracle only.
+
+A slice-end tick that changes the cycle counter adds a 'C' effect: the frontend's vblank Stop() zeroes it inside the tick (threaded rendering off, vblank pacing on), so the next slice runs one block. Folded from wccf/trace d94e5460.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/maple/maple_if.cpp              |   2 +
+ core/hw/sh4/CMakeLists.txt              |   1 +
+ core/hw/sh4/aot/aot_module.cpp          |  12 +
+ core/hw/sh4/aot/aot_trace.cpp           | 291 ++++++++++++++++++++++++
+ core/hw/sh4/aot/aot_trace.h             |  33 +++
+ core/hw/sh4/interpr/sh4_interpreter.cpp |   9 +-
+ core/hw/sh4/sh4_interrupts.cpp          |   5 +-
+ core/hw/sh4/sh4_mem.cpp                 |   5 +
+ core/hw/sh4/storeq.cpp                  |   2 +
+ 9 files changed, 357 insertions(+), 3 deletions(-)
+ create mode 100644 core/hw/sh4/aot/aot_trace.cpp
+ create mode 100644 core/hw/sh4/aot/aot_trace.h
+
+diff --git a/core/hw/maple/maple_if.cpp b/core/hw/maple/maple_if.cpp
+index c057dfbc..19bbbd8f 100644
+--- a/core/hw/maple/maple_if.cpp
++++ b/core/hw/maple/maple_if.cpp
+@@ -4,6 +4,7 @@
+ #include "hw/holly/holly_intc.h"
+ #include "hw/holly/sb.h"
+ #include "hw/sh4/sh4_mem.h"
++#include "hw/sh4/aot/aot_trace.h"
+ #include "hw/sh4/sh4_sched.h"
+ #include "network/ggpo.h"
+ #include "hw/naomi/card_reader.h"
+@@ -329,6 +330,7 @@ static int maple_schd(int tag, int cycles, int jitter, void *arg)
+ 			size_t size = pair.second.size() * sizeof(u32);
+ 			u32 *p = (u32 *)GetMemPtr(pair.first, size);
+ 			memcpy(p, pair.second.data(), size);
++			aot_trace_ram(pair.first, size);
+ 		}
+ 		SB_MDST = 0;
+ 		asic_RaiseInterrupt(holly_MAPLE_DMA);
+diff --git a/core/hw/sh4/CMakeLists.txt b/core/hw/sh4/CMakeLists.txt
+index 878aecb9..037be139 100644
+--- a/core/hw/sh4/CMakeLists.txt
++++ b/core/hw/sh4/CMakeLists.txt
+@@ -5,6 +5,7 @@ target_sources(${PROJECT_NAME} PRIVATE
+         aot/aot_switch.cpp
+         aot/aot_game.cpp
+         aot/aot_module.cpp
++        aot/aot_trace.cpp
+         dyna/blockmanager.cpp
+         dyna/blockmanager.h
+         dyna/decoder.cpp
+diff --git a/core/hw/sh4/aot/aot_module.cpp b/core/hw/sh4/aot/aot_module.cpp
+index c1aba05b..5e203ab8 100644
+--- a/core/hw/sh4/aot/aot_module.cpp
++++ b/core/hw/sh4/aot/aot_module.cpp
+@@ -4,6 +4,7 @@
+ #include "hw/sh4/sh4_core.h"
+ #include "hw/sh4/sh4_mem.h"
+ #include "log/Log.h"
++#include "aot_trace.h"
+ #include <string>
+ #ifdef _WIN32
+ #include <windows.h>
+@@ -68,6 +69,17 @@ static void fillApi(AotHostApi& api)
+ 	api.biosRead = aot_bios_read;
+ 	api.replayRead = aot_replay_read;
+ 	api.replayWrite = aot_replay_write;
++	if (aot_trace_enabled())
++	{
++		api.read8 = aot_trace_read8;
++		api.read16 = aot_trace_read16;
++		api.read32 = aot_trace_read32;
++		api.read64 = aot_trace_read64;
++		api.write8 = aot_trace_write8;
++		api.write16 = aot_trace_write16;
++		api.write32 = aot_trace_write32;
++		api.write64 = aot_trace_write64;
++	}
+ }
+ 
+ static void load()
+diff --git a/core/hw/sh4/aot/aot_trace.cpp b/core/hw/sh4/aot/aot_trace.cpp
+new file mode 100644
+index 00000000..c9f8880b
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_trace.cpp
+@@ -0,0 +1,291 @@
++// MMIO + interrupt trace for rt-core's replay mode (see aot_trace.h). Oracle only.
++#include "aot_trace.h"
++#include "aot_runtime.h"
++#include "hw/sh4/sh4_mem.h"
++#include "hw/sh4/sh4_mmr.h"
++#include "hw/mem/addrspace.h"
++#include <cstdlib>
++#include <cstring>
++#include <vector>
++
++namespace {
++
++constexpr u32 ROM_SIZE = 0x200000;	// NAOMI boot ROM, area 0
++
++FILE *out;
++bool checked, pending, on;
++u64 startSlice = ~0ull, endSlice;
++u64 lengthSlices = 26785714;	// 60 s at 200 MHz / 448
++int depth;	// > 0 inside a traced access or a scheduler tick: device code, not the CPU
++int tickCycles;	// cycle counter at the tick's start: Emulator::vblank -> Stop() zeroes it at each frame end
++std::vector<u8> buf;
++
++ReadMem8Func r8; ReadMem16Func r16; ReadMem32Func r32; ReadMem64Func r64;
++WriteMem8Func w8; WriteMem16Func w16; WriteMem32Func w32; WriteMem64Func w64;
++SQWriteFunc *realSq;
++
++void check()
++{
++	if (checked)
++		return;
++	checked = true;
++	const char *p = getenv("VNBA_TRACE");
++	if (p == nullptr)
++		return;
++	out = fopen(p, "wb");
++	if (out == nullptr)
++	{
++		ERROR_LOG(DYNAREC, "AOT trace: cannot write %s", p);
++		return;
++	}
++	if (const char *s = getenv("VNBA_TRACE_START"))
++		startSlice = strtoull(s, nullptr, 10);
++	if (const char *s = getenv("VNBA_TRACE_SLICES"))
++		lengthSlices = strtoull(s, nullptr, 10);
++	pending = true;
++	buf.reserve(8 << 20);
++}
++
++// what the replay serves from the trace: everything but system RAM and the boot ROM
++inline bool traced(u32 a)
++{
++	return !aot_is_ram(a) && !((a >> 29) != 7 && (a & 0x1FFFFFFF) < ROM_SIZE);
++}
++
++template<typename T> void put(T v)
++{
++	const u8 *p = (const u8 *)&v;
++	buf.insert(buf.end(), p, p + sizeof(T));
++}
++
++void flush(bool force = false)
++{
++	if (out != nullptr && depth == 0 && (force || buf.size() >= (4u << 20)))
++	{
++		fwrite(buf.data(), 1, buf.size(), out);
++		buf.clear();
++	}
++}
++
++void schedChanged(int before)
++{
++	if (Sh4cntx.sh4_sched_next != before)
++	{
++		put<u8>('N');
++		put<s32>(Sh4cntx.sh4_sched_next);
++	}
++}
++
++struct Nested {
++	Nested() { depth++; }
++	~Nested() { depth--; }
++};
++
++template<typename T, typename F> T traceRead(u32 a, F real)
++{
++	if (!on || depth != 0 || !traced(a))
++		return real(a);
++	size_t at = buf.size();
++	put<u8>('R');
++	put<u8>(sizeof(T));
++	put<u32>(a);
++	put<u64>(0);
++	int sched = Sh4cntx.sh4_sched_next;
++	T v;
++	{
++		Nested n;
++		v = real(a);
++	}
++	u64 v64 = v;
++	memcpy(&buf[at + 6], &v64, 8);
++	schedChanged(sched);
++	flush();
++	return v;
++}
++
++template<typename T, typename F> void traceWrite(u32 a, T v, F real)
++{
++	if (!on || depth != 0 || !traced(a))
++	{
++		real(a, v);
++		return;
++	}
++	put<u8>('W');
++	put<u8>(sizeof(T));
++	put<u32>(a);
++	put<u64>(v);
++	int sched = Sh4cntx.sh4_sched_next;
++	{
++		Nested n;
++		real(a, v);
++	}
++	schedChanged(sched);
++	flush();
++}
++
++u8 DYNACALL tr8(u32 a) { return traceRead<u8>(a, r8); }
++u16 DYNACALL tr16(u32 a) { return traceRead<u16>(a, r16); }
++u32 DYNACALL tr32(u32 a) { return traceRead<u32>(a, r32); }
++u64 DYNACALL tr64(u32 a) { return traceRead<u64>(a, r64); }
++void DYNACALL tw8(u32 a, u8 v) { traceWrite(a, v, w8); }
++void DYNACALL tw16(u32 a, u16 v) { traceWrite(a, v, w16); }
++void DYNACALL tw32(u32 a, u32 v) { traceWrite(a, v, w32); }
++void DYNACALL tw64(u32 a, u64 v) { traceWrite(a, v, w64); }
++
++void DYNACALL traceSq(u32 dst, Sh4Context *ctx)
++{
++	if (!on || depth != 0)
++	{
++		realSq(dst, ctx);
++		return;
++	}
++	// target as setSqwHandler computes it with the MMU off (QACR0 for both queues)
++	u32 target = ((u32)CCN_QACR0.Area << 26) | (dst & 0x03FFFFE0);
++	const u8 *d = ctx->sq_buffer[(dst >> 5) & 1].data;
++	u32 h = 2166136261u;
++	for (int i = 0; i < 32; i++)
++		h = (h ^ d[i]) * 16777619u;
++	put<u8>('Q');
++	put<u32>(dst);
++	put<u32>(target);
++	put<u32>(h);
++	int sched = Sh4cntx.sh4_sched_next;
++	{
++		Nested n;
++		realSq(dst, ctx);
++	}
++	schedChanged(sched);
++	flush();
++}
++
++void snapshot(u64 slice, u32 digest)
++{
++	buf.insert(buf.end(), "WCCFTRC1", "WCCFTRC1" + 8);
++	put<u32>(1);
++	put<u32>(sizeof(Sh4Context));
++	put<u32>(RAM_SIZE);
++	put<u32>(ROM_SIZE);
++	put<u64>(slice);
++	put<u32>(digest);
++	put<u32>(0);
++	put(Sh4cntx);
++	flush(true);
++	fwrite(&mem_b[0], 1, RAM_SIZE, out);
++	for (u32 a = 0; a < ROM_SIZE; a += 4)
++		put<u32>(addrspace::read32(a));
++	flush(true);
++	on = true;
++	pending = false;
++	endSlice = slice + lengthSlices;
++	NOTICE_LOG(DYNAREC, "AOT trace: snapshot at slice %llu, pc %08x", (unsigned long long)slice, Sh4cntx.pc);
++}
++
++} // namespace
++
++bool aot_trace_enabled()
++{
++	check();
++	return out != nullptr;
++}
++
++void aot_trace_wrap_handlers()
++{
++	if (!aot_trace_enabled())
++		return;
++	r8 = ReadMem8; r16 = ReadMem16; r32 = ReadMem32; r64 = ReadMem64;
++	w8 = WriteMem8; w16 = WriteMem16; w32 = WriteMem32; w64 = WriteMem64;
++	ReadMem8 = tr8; ReadMem16 = tr16; ReadMem32 = tr32; ReadMem64 = tr64;
++	WriteMem8 = tw8; WriteMem16 = tw16; WriteMem32 = tw32; WriteMem64 = tw64;
++}
++
++void aot_trace_wrap_sq()
++{
++	if (!aot_trace_enabled())
++		return;
++	realSq = p_sh4rcb->cntx.doSqWrite;
++	p_sh4rcb->cntx.doSqWrite = traceSq;
++}
++
++void aot_trace_ram(u32 dst, u32 size)
++{
++	if (!on || size == 0 || !aot_is_ram(dst))
++		return;
++	const u8 *p = GetMemPtr(dst, size);
++	if (p == nullptr)
++		return;
++	put<u8>('M');
++	put<u32>(dst);
++	put<u32>(size);
++	buf.insert(buf.end(), p, p + size);
++	flush();
++}
++
++void aot_trace_interrupt(u16 intEvn)
++{
++	if (!on)
++		return;
++	put<u8>('I');
++	put<u16>(intEvn);
++	put<u32>(Sh4cntx.pc);
++	put<s32>(Sh4cntx.cycle_counter);
++	flush();
++}
++
++void aot_trace_slice(u64 slice, u32 digest)
++{
++	if (!aot_trace_enabled())
++		return;
++	if (pending)
++	{
++		u32 pc = Sh4cntx.pc & 0x1FFFFFFF;
++		if (startSlice != ~0ull ? slice >= startSlice : pc >= 0x0C020000 && pc < 0x0C320000)
++			snapshot(slice, digest);
++	}
++	else if (on && slice >= endSlice)
++	{
++		put<u8>('E');
++		put<u64>(slice);
++		flush(true);
++		fclose(out);
++		out = nullptr;
++		on = false;
++		NOTICE_LOG(DYNAREC, "AOT trace: closed at slice %llu", (unsigned long long)slice);
++	}
++}
++
++size_t aot_trace_tick_begin(u64 slice)
++{
++	if (!on)
++		return 0;
++	size_t mark = buf.size();
++	put<u8>('T');
++	put<u64>(slice);
++	tickCycles = Sh4cntx.cycle_counter;
++	depth++;
++	return mark;
++}
++
++void aot_trace_tick_end(size_t mark, int schedBefore)
++{
++	if (!on)
++		return;
++	depth--;
++	schedChanged(schedBefore);
++	if (Sh4cntx.cycle_counter != tickCycles)
++	{
++		put<u8>('C');	// effect: s32 cycle counter after the tick
++		put<s32>(Sh4cntx.cycle_counter);
++	}
++	if (buf.size() == mark + 9)
++		buf.resize(mark);	// nothing happened at this slice end
++	flush();
++}
++
++u8 DYNACALL aot_trace_read8(u32 a) { return traceRead<u8>(a, &addrspace::readt<u8>); }
++u16 DYNACALL aot_trace_read16(u32 a) { return traceRead<u16>(a, &addrspace::readt<u16>); }
++u32 DYNACALL aot_trace_read32(u32 a) { return traceRead<u32>(a, &addrspace::read32); }
++u64 DYNACALL aot_trace_read64(u32 a) { return traceRead<u64>(a, &addrspace::read64); }
++void DYNACALL aot_trace_write8(u32 a, u8 v) { traceWrite(a, v, &addrspace::write8); }
++void DYNACALL aot_trace_write16(u32 a, u16 v) { traceWrite(a, v, &addrspace::write16); }
++void DYNACALL aot_trace_write32(u32 a, u32 v) { traceWrite(a, v, &addrspace::write32); }
++void DYNACALL aot_trace_write64(u32 a, u64 v) { traceWrite(a, v, &addrspace::write64); }
+diff --git a/core/hw/sh4/aot/aot_trace.h b/core/hw/sh4/aot/aot_trace.h
+new file mode 100644
+index 00000000..e0f40ac8
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_trace.h
+@@ -0,0 +1,33 @@
++// MMIO + interrupt trace for rt-core's replay mode (oracle only, never shipped).
++//
++// VNBA_TRACE=<file>          write the trace (format: repo rt-core/src/rt_core.cpp, class Replay)
++// VNBA_TRACE_START=<slice>   snapshot at this timeslice (default: the first slice whose pc is in the
++//                            game program 0c020000-0c320000)
++// VNBA_TRACE_SLICES=<n>      trace length in timeslices (default 60 s = 26785714)
++//
++// The snapshot (Sh4Context, RAM, boot ROM) is taken at a slice end; then every CPU access outside RAM
++// and the boot ROM (interpreter handlers, game module host API, store queues), device writes to RAM,
++// scheduler changes and taken interrupts follow in CPU order. Set VNBA_SLICE_DIGEST too: the replay's
++// digest lines continue the oracle's numbering.
++#pragma once
++#include "types.h"
++#include "hw/sh4/sh4_if.h"
++
++bool aot_trace_enabled();
++void aot_trace_wrap_handlers();	// end of SetMemoryHandlers
++void aot_trace_wrap_sq();	// end of setSqwHandler
++void aot_trace_ram(u32 dst, u32 size);	// a device wrote guest RAM
++void aot_trace_interrupt(u16 intEvn);	// UpdateINTC takes an interrupt
++void aot_trace_slice(u64 slice, u32 digest);	// UpdateSystem_INTC entry, before the digest step
++size_t aot_trace_tick_begin(u64 slice);	// around the scheduler tick of a slice end
++void aot_trace_tick_end(size_t mark, int schedBefore);
++
++// game module host API while tracing
++u8 DYNACALL aot_trace_read8(u32 addr);
++u16 DYNACALL aot_trace_read16(u32 addr);
++u32 DYNACALL aot_trace_read32(u32 addr);
++u64 DYNACALL aot_trace_read64(u32 addr);
++void DYNACALL aot_trace_write8(u32 addr, u8 data);
++void DYNACALL aot_trace_write16(u32 addr, u16 data);
++void DYNACALL aot_trace_write32(u32 addr, u32 data);
++void DYNACALL aot_trace_write64(u32 addr, u64 data);
+diff --git a/core/hw/sh4/interpr/sh4_interpreter.cpp b/core/hw/sh4/interpr/sh4_interpreter.cpp
+index b5c435fe..1033a2dc 100644
+--- a/core/hw/sh4/interpr/sh4_interpreter.cpp
++++ b/core/hw/sh4/interpr/sh4_interpreter.cpp
+@@ -13,6 +13,7 @@
+ #include "../sh4_cache.h"
+ #include "debug/gdb_server.h"
+ #include "../sh4_cycles.h"
++#include "../aot/aot_trace.h"
+ 
+ Sh4ICache icache;
+ Sh4OCache ocache;
+@@ -185,7 +186,7 @@ static void sliceDigestStep()
+ 	u32 vals[] = { Sh4cntx.pc, (u32)Sh4cntx.cycle_counter, (u32)Sh4cntx.sh4_sched_next, h, Sh4cntx.sr.getFull(), Sh4cntx.pr };
+ 	for (u32 v : vals)
+ 		sliceDigest = (sliceDigest ^ v) * 16777619u;
+-	if ((sliceCount & 4095) == 4095)
++	if (sliceDigestFile != nullptr && (sliceCount & 4095) == 4095)
+ 	{
+ 		u64 rh = 1469598103934665603ull;
+ 		const u64 *ram = (const u64 *)&mem_b[0];
+@@ -207,11 +208,15 @@ int UpdateSystem_INTC()
+ 		if (const char *p = getenv("VNBA_SLICE_DIGEST"))
+ 			sliceDigestFile = fopen(p, "w");
+ 	}
+-	if (sliceDigestFile != nullptr)
++	aot_trace_slice(sliceCount, sliceDigest);
++	if (sliceDigestFile != nullptr || aot_trace_enabled())
+ 		sliceDigestStep();
+ 	Sh4cntx.sh4_sched_next -= SH4_TIMESLICE;
++	const int schedBefore = Sh4cntx.sh4_sched_next;
++	const size_t traceMark = aot_trace_tick_begin(sliceCount - 1);
+ 	if (Sh4cntx.sh4_sched_next < 0)
+ 		sh4_sched_tick(SH4_TIMESLICE);
++	aot_trace_tick_end(traceMark, schedBefore);
+ 	if (Sh4cntx.interrupt_pend)
+ 		return UpdateINTC();
+ 	else
+diff --git a/core/hw/sh4/sh4_interrupts.cpp b/core/hw/sh4/sh4_interrupts.cpp
+index 49a3be45..76758eec 100644
+--- a/core/hw/sh4/sh4_interrupts.cpp
++++ b/core/hw/sh4/sh4_interrupts.cpp
+@@ -16,6 +16,7 @@
+ #include "oslib/oslib.h"
+ #include "debug/gdb_server.h"
+ #include "serialize.h"
++#include "aot/aot_trace.h"
+ #include <cassert>
+ 
+ //these are fixed
+@@ -155,7 +156,9 @@ int UpdateINTC()
+ 	if (!Sh4cntx.interrupt_pend)
+ 		return 0;
+ 
+-	Do_Interrupt(InterruptEnvId[bitscanrev(Sh4cntx.interrupt_pend)]);
++	Sh4ExceptionCode evt = InterruptEnvId[bitscanrev(Sh4cntx.interrupt_pend)];
++	aot_trace_interrupt(evt);
++	Do_Interrupt(evt);
+ 	return 1;
+ }
+ 
+diff --git a/core/hw/sh4/sh4_mem.cpp b/core/hw/sh4/sh4_mem.cpp
+index 8dbbc0b4..c16e5155 100644
+--- a/core/hw/sh4/sh4_mem.cpp
++++ b/core/hw/sh4/sh4_mem.cpp
+@@ -12,6 +12,7 @@
+ #include "hw/mem/addrspace.h"
+ #include "hw/sh4/modules/mmu.h"
+ #include "cfg/option.h"
++#include "aot/aot_trace.h"
+ 
+ #ifdef STRICT_MODE
+ #include "sh4_cache.h"
+@@ -206,6 +207,7 @@ void WriteMemBlock_nommu_dma(u32 dst, u32 src, u32 size)
+ 	if (dst_ismem && src_ismem)
+ 	{
+ 		memcpy(dst_ptr, src_ptr, size);
++		aot_trace_ram(dst, size);
+ 	}
+ 	else if (src_ismem)
+ 	{
+@@ -216,6 +218,7 @@ void WriteMemBlock_nommu_dma(u32 dst, u32 src, u32 size)
+ 		verify(size % 4 == 0);
+ 		for (u32 i = 0; i < size; i += 4)
+ 			WriteMem32_nommu(dst + i, ReadMem32_nommu(src + i));
++		aot_trace_ram(dst, size);
+ 	}
+ }
+ 
+@@ -251,6 +254,7 @@ void WriteMemBlock_nommu_ptr(u32 dst, const u32 *src, u32 size)
+ 			}
+ 		}
+ 	}
++	aot_trace_ram(dst, size);
+ }
+ 
+ void WriteMemBlock_nommu_sq(u32 dst, const SQBuffer *src)
+@@ -333,4 +337,5 @@ void SetMemoryHandlers()
+ 		WriteMem32 = &addrspace::write32;
+ 		WriteMem64 = &addrspace::write64;
+ 	}
++	aot_trace_wrap_handlers();
+ }
+diff --git a/core/hw/sh4/storeq.cpp b/core/hw/sh4/storeq.cpp
+index 18133c29..ff2fd1eb 100644
+--- a/core/hw/sh4/storeq.cpp
++++ b/core/hw/sh4/storeq.cpp
+@@ -17,6 +17,7 @@
+ #include "sh4_if.h"
+ #include "sh4_mem.h"
+ #include "modules/mmu.h"
++#include "aot/aot_trace.h"
+ #include "hw/pvr/pvr_mem.h"
+ 
+ static u32 CCN_QACR_TR[2];
+@@ -105,4 +106,5 @@ void setSqwHandler()
+ 			break;
+ 		}
+ 	}
++	aot_trace_wrap_sq();
+ }
+-- 
+2.56.0.windows.2
+

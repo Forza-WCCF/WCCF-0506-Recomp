@@ -1,0 +1,48 @@
+From 371b114b308ac1929be71cad8ca665b18df90d4d Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:25:31 +0100
+Subject: [PATCH] fix(aot): verify mode keeps the store queues and the
+ interrupt mask consistent
+
+A misaligned store-queue write in the replay pass ran past sq_buffer[1] into xf; it is clamped inside the 64 bytes as rt-core does. Both context restores now decode SR again, so the static interrupt mask follows the restored SR, and the second UpdateINTC after the restore is gone: the reference took any interrupt in pass 1, and under pass 2's stale mask it could take another.
+---
+ core/hw/sh4/aot/aot_executor.cpp | 8 +++++---
+ 1 file changed, 5 insertions(+), 3 deletions(-)
+
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+index 7bf0867e..15c8332d 100644
+--- a/core/hw/sh4/aot/aot_executor.cpp
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -211,8 +211,9 @@ void aot_replay_write(u32 addr, u32 size, u64 value)
+ {
+ 	// the store queues are CPU state (pass 1 wrote them through the handlers): keep the AOT block's data for
+ 	// the flush hash and compare()
++	// (both buffers are 64 contiguous bytes; a misaligned access is clamped inside them, as rt-core does)
+ 	if ((addr >> 26) == 0x38 && size <= 8)
+-		memcpy(&Sh4cntx.sq_buffer[(addr >> 5) & 1].data[addr & 31], &value, size);
++		memcpy(&Sh4cntx.sq_buffer[0].data[std::min<u32>(addr & 63, 64 - size)], &value, size);
+ 	if (journalPos >= journal.size() || !journal[journalPos].write || journal[journalPos].addr != addr
+ 			|| journal[journalPos].size != size || journal[journalPos].value != value)
+ 	{
+@@ -556,6 +557,7 @@ private:
+ 		// 2. AOT, replaying the journal
+ 		memcpy(ctx, &snap, sizeof(Sh4Context));
+ 		ctx->restoreHostRoundingMode();	// pass 1 left the host mode of the block's last FPSCR write
++		SRdecode();	// and the interrupt mask of its last SR write
+ 		setMemHandlers(2);
+ 		ctx->doSqWrite = repSqWrite;
+ 		journalPos = 0;
+@@ -611,8 +613,8 @@ private:
+ 		memcpy(ctx, &ref, sizeof(Sh4Context));
+ 		ctx->cycle_counter = cycles;
+ 		ctx->restoreHostRoundingMode();
+-		if (intcPending)
+-			UpdateINTC();
++		// the reference took any interrupt in pass 1; a second UpdateINTC under pass 2's mask could take another
++		SRdecode();
+ 	}
+ 
+ 	static std::string compare(const Sh4Context& a, const Sh4Context& b)
+-- 
+2.56.0.windows.2
+

@@ -1,0 +1,245 @@
+From 8829fc1a234ab9ea15f0ba114e382a311b0179bf Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:51:19 +0100
+Subject: [PATCH] feat(pvr): VNBA_TA_HASH writes a per-frame hash of the TA
+ input
+
+FNV-1a 64 over the store-queue bursts and ch2-DMA payloads to the TA poly FIFO, one line per write of 1 to STARTRENDER: "<slice> ta frame=<n> bytes=<count> fnv=<16 hex>". The slice counter now counts without the digest too. Reads only: no cycle charge, no state change.
+---
+ core/hw/pvr/pvr_mem.cpp                 | 53 +++++++++++++++++++++
+ core/hw/pvr/pvr_mem.h                   |  3 ++
+ core/hw/pvr/pvr_regs.cpp                |  2 +
+ core/hw/sh4/interpr/sh4_interpreter.cpp |  4 ++
+ core/hw/sh4/sh4_core.h                  |  1 +
+ tests/CMakeLists.txt                    |  1 +
+ tests/src/TaHashTest.cpp                | 62 +++++++++++++++++++++++++
+ 7 files changed, 126 insertions(+)
+ create mode 100644 tests/src/TaHashTest.cpp
+
+diff --git a/core/hw/pvr/pvr_mem.cpp b/core/hw/pvr/pvr_mem.cpp
+index 2ce173a4..98684cc5 100644
+--- a/core/hw/pvr/pvr_mem.cpp
++++ b/core/hw/pvr/pvr_mem.cpp
+@@ -10,6 +10,7 @@
+ #include "hw/holly/sb.h"
+ #include "hw/holly/holly_intc.h"
+ #include "serialize.h"
++#include "hw/sh4/sh4_core.h"
+ 
+ RamRegion vram;
+ 
+@@ -240,11 +241,61 @@ template void pvr_write32p<u16, true>(u32 addr, u16 data);
+ template void pvr_write32p<u32, false>(u32 addr, u32 data);
+ template void pvr_write32p<u32, true>(u32 addr, u32 data);
+ 
++// VNBA_TA_HASH=<file>: FNV-1a 64 over the TA poly input (store-queue bursts
++// and ch2-DMA payloads, in arrival order) between writes of 1 to STARTRENDER, one line per such write:
++// "<slice> ta frame=<n> bytes=<count> fnv=<16 hex>". rt writes the same line; change both together. Reads only.
++static FILE *taHashFile;
++static int taHashState;	// 0 = env not read yet, 1 = off, 2 = on
++static u64 taHash = 14695981039346656037ull, taHashBytes, taHashFrame;
++
++void ta_hash_open(const char *path)
++{
++	if (taHashFile != nullptr)
++		fclose(taHashFile);
++	taHashFile = path != nullptr ? fopen(path, "w") : nullptr;
++	taHashState = taHashFile != nullptr ? 2 : 1;
++	taHash = 14695981039346656037ull;
++	taHashBytes = taHashFrame = 0;
++}
++
++static bool taHashOn()
++{
++	if (likely(taHashState == 1))
++		return false;
++	if (taHashState == 0)
++		ta_hash_open(getenv("VNBA_TA_HASH"));
++	return taHashState == 2;
++}
++
++static void taHashFeed(const SQBuffer *data, u32 count)
++{
++	const u8 *p = (const u8 *)data;
++	for (u32 i = 0; i < count * sizeof(SQBuffer); i++)
++		taHash = (taHash ^ p[i]) * 1099511628211ull;
++	taHashBytes += count * sizeof(SQBuffer);
++}
++
++void ta_hash_startrender()
++{
++	if (!taHashOn())
++		return;
++	fprintf(taHashFile, "%llu ta frame=%llu bytes=%llu fnv=%016llx\n", (unsigned long long)sh4_slice_count(),
++			(unsigned long long)taHashFrame, (unsigned long long)taHashBytes, (unsigned long long)taHash);
++	fflush(taHashFile);
++	taHashFrame++;
++	taHash = 14695981039346656037ull;
++	taHashBytes = 0;
++}
++
+ void DYNACALL TAWrite(u32 address, const SQBuffer *data, u32 count)
+ {
+ 	if ((address & 0x800000) == 0)
++	{
+ 		// TA poly
++		if (unlikely(taHashOn()))
++			taHashFeed(data, count);
+ 		ta_vtx_data(data, count);
++	}
+ 	else
+ 		// YUV Converter
+ 		YUV_data(data, count);
+@@ -257,6 +308,8 @@ void DYNACALL TAWriteSQ(u32 address, const SQBuffer *sqb)
+ 
+ 	if (likely(address_w < 0x800000)) //TA poly
+ 	{
++		if (unlikely(taHashOn()))
++			taHashFeed(sq, 1);
+ 		ta_vtx_data32(sq);
+ 	}
+ 	else if (likely(address_w < 0x1000000)) //Yuv Converter
+diff --git a/core/hw/pvr/pvr_mem.h b/core/hw/pvr/pvr_mem.h
+index ec718f9b..1bc10745 100644
+--- a/core/hw/pvr/pvr_mem.h
++++ b/core/hw/pvr/pvr_mem.h
+@@ -12,6 +12,9 @@ void pvr_WriteReg(u32 paddr, u32 data);
+ 
+ void DYNACALL TAWrite(u32 address, const SQBuffer *data, u32 count);
+ void DYNACALL TAWriteSQ(u32 address, const SQBuffer *sqb);
++// VNBA_TA_HASH=<file>: per-frame hash of the TA input, see pvr_mem.cpp. ta_hash_open(nullptr) closes the file.
++void ta_hash_open(const char *path);
++void ta_hash_startrender();
+ 
+ void YUV_start();
+ void YUV_serialize(Serializer& ser);
+diff --git a/core/hw/pvr/pvr_regs.cpp b/core/hw/pvr/pvr_regs.cpp
+index ddb053b6..098396a0 100644
+--- a/core/hw/pvr/pvr_regs.cpp
++++ b/core/hw/pvr/pvr_regs.cpp
+@@ -129,6 +129,8 @@ void pvr_WriteReg(u32 paddr,u32 data)
+ 		return; // read only
+ 
+ 	case STARTRENDER_addr:
++		if (data == 1)
++			ta_hash_startrender();
+ 		rend_start_render();
+ 		YUV_start();
+ 		return;
+diff --git a/core/hw/sh4/interpr/sh4_interpreter.cpp b/core/hw/sh4/interpr/sh4_interpreter.cpp
+index ad2747e7..5907e941 100644
+--- a/core/hw/sh4/interpr/sh4_interpreter.cpp
++++ b/core/hw/sh4/interpr/sh4_interpreter.cpp
+@@ -214,6 +214,8 @@ static void sliceDigestStep()
+ 	sliceCount++;
+ }
+ 
++u64 sh4_slice_count() { return sliceCount; }
++
+ // every SH4_TIMESLICE cycles
+ int UpdateSystem_INTC()
+ {
+@@ -233,6 +235,8 @@ int UpdateSystem_INTC()
+ 	aot_trace_slice(sliceCount, sliceDigest);
+ 	if (sliceDigestFile != nullptr || aot_trace_enabled())
+ 		sliceDigestStep();
++	else
++		sliceCount++;	// for the VNBA_TA_HASH slice field: the same count with or without the digest
+ 	Sh4cntx.sh4_sched_next -= SH4_TIMESLICE;
+ 	const int schedBefore = Sh4cntx.sh4_sched_next;
+ 	const size_t traceMark = aot_trace_tick_begin(sliceCount - 1);
+diff --git a/core/hw/sh4/sh4_core.h b/core/hw/sh4/sh4_core.h
+index 868616dc..0bffe5b2 100644
+--- a/core/hw/sh4/sh4_core.h
++++ b/core/hw/sh4/sh4_core.h
+@@ -4,6 +4,7 @@
+ #include <cmath>
+ 
+ int UpdateSystem_INTC();
++u64 sh4_slice_count();	// timeslices completed (UpdateSystem_INTC calls)
+ bool UpdateSR();
+ void setDefaultRoundingMode();
+ 
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index c1040a5a..efbc1c96 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -29,6 +29,7 @@ target_sources(${PROJECT_NAME} PRIVATE
+         src/Sh4InterpreterTest.cpp
+         src/AotStaticTest.cpp
+         src/SorterTest.cpp
++        src/TaHashTest.cpp
+         src/MmuTest.cpp
+         src/WinCEMmuTest.cpp
+         src/IniFileTest.cpp
+diff --git a/tests/src/TaHashTest.cpp b/tests/src/TaHashTest.cpp
+new file mode 100644
+index 00000000..1b74cea0
+--- /dev/null
++++ b/tests/src/TaHashTest.cpp
+@@ -0,0 +1,62 @@
++// VNBA_TA_HASH: the per-frame TA input hash folds store-queue bursts and ch2-DMA payloads to the TA poly FIFO in
++// arrival order and writes one line per STARTRENDER. rt writes the same line from its own machine (row 7).
++#include "gtest/gtest.h"
++#include "emulator.h"
++#include "hw/holly/sb.h"
++#include "hw/pvr/pvr_mem.h"
++#include "hw/sh4/modules/dmac.h"
++#include "hw/sh4/sh4_core.h"
++#include "hw/sh4/sh4_mem.h"
++#include "hw/sh4/sh4_mmr.h"
++#include <cstdio>
++#include <cstring>
++#include <filesystem>
++#include <fstream>
++#include <string>
++
++// 32 bytes, distinct per k; byte 3 = 0x20 makes the PCW a user tile clip (no TA state change)
++static SQBuffer pattern(u32 k)
++{
++	SQBuffer b;
++	for (u32 i = 0; i < 32; i++)
++		b.data[i] = (u8)((k * 32 + i) * 37 + 11);
++	b.data[3] = 0x20;
++	return b;
++}
++
++TEST(TaHashTest, StoreQueueAndDmaBytesFoldIntoOneLinePerStartRender)
++{
++	emu.init(DC_PLATFORM_NAOMI);
++	const std::string path = (std::filesystem::temp_directory_path() / "flycast-ta-hash-test.txt").string();
++	ta_hash_open(path.c_str());
++
++	SQBuffer sq[2] = { pattern(0), pattern(9) };
++	TAWriteSQ(0x10000000, sq);	// TA poly through the store queue: sq[0]
++	TAWriteSQ(0x11000020, sq);	// direct texture path: not TA input
++
++	SQBuffer dma[2] = { pattern(1), pattern(2) };
++	memcpy(GetMemPtr(0x0C001000, sizeof(dma)), dma, sizeof(dma));
++	DMAC_DMAOR.full = 0x8201;
++	DMAC_SAR(2) = 0x0C001000;
++	SB_C2DSTAT = 0x10000000;
++	SB_C2DLEN = sizeof(dma);
++	DMAC_Ch2St();	// TA poly through ch2 DMA: dma[0], dma[1]
++
++	const u64 slice = sh4_slice_count();
++	ta_hash_startrender();
++	ta_hash_startrender();	// an empty frame
++	ta_hash_open(nullptr);
++
++	std::ifstream f(path);
++	std::string l0, l1, rest;
++	std::getline(f, l0);
++	std::getline(f, l1);
++	const std::string s = std::to_string(slice);
++	// FNV-1a 64 of pattern(0) pattern(1) pattern(2), computed outside Flycast
++	EXPECT_EQ(l0, s + " ta frame=0 bytes=96 fnv=39841532e8c43417");
++	EXPECT_EQ(l1, s + " ta frame=1 bytes=0 fnv=cbf29ce484222325");
++	EXPECT_FALSE(std::getline(f, rest));
++	f.close();
++	std::filesystem::remove(path);
++	emu.term();
++}
+-- 
+2.56.0.windows.2
+

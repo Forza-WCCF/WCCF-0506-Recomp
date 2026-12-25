@@ -1,0 +1,10 @@
+[package]
+name = "wccf-server-log"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+description = "The server programs' Shift-JIS (CP932) log text as UTF-8 lines"
+
+[dependencies]
+encoding_rs = "0.8"

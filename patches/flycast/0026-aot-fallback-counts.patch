@@ -1,0 +1,136 @@
+From b465f939d5ee3abccbfc1cad6924e4f317513f0e Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:06:46 +0100
+Subject: [PATCH] feat(aot): count fallback runs per block and below the
+ program after the game entry
+
+---
+ core/hw/sh4/aot/aot_executor.cpp | 28 ++++++++++++++++++++++++++--
+ tests/src/AotStaticTest.cpp      |  9 ++++++++-
+ 2 files changed, 34 insertions(+), 3 deletions(-)
+
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+index 7a935c18..2544e58b 100644
+--- a/core/hw/sh4/aot/aot_executor.cpp
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -282,6 +282,8 @@ public:
+ 	void runOne(const AotBlockEntry& e) { Instance = this; runBlock(e); Instance = nullptr; }
+ 	// test hook: program fallbacks in all and after the game entry
+ 	std::pair<u64, u64> programFallbackCounts() const { return { programFallbacks, entryFallbacks }; }
++	// test hook: fallbacks below the program range after the game entry
++	u64 belowProgramFallbacks() const { return belowFallbacks; }
+ 
+ 	void Term() override
+ 	{
+@@ -296,7 +298,17 @@ public:
+ 			// the boot loader's blocks before the game entry are not in the module by design
+ 			fprintf(stderr, "AOT program after entry: %llu interpreted blocks of %llu block runs\n",
+ 					(unsigned long long)entryFallbacks, (unsigned long long)entryRuns());
++			fprintf(stderr, "AOT below program after entry: %llu interpreted blocks\n", (unsigned long long)belowFallbacks);
+ 		}
++		// VNBA_AOT_COUNTS=<file>: "pc fpu runs" for every fallback block that ran after the game entry
++		if (const char *p = getenv("VNBA_AOT_COUNTS"))
++			if (FILE *f = fopen(p, "w"))
++			{
++				for (const auto& [k, fb] : fallbacks)
++					if (fb.afterEntry != 0)
++						fprintf(f, "%08x %06x %llu\n", (u32)k, (u32)(k >> 32), (unsigned long long)fb.afterEntry);
++				fclose(f);
++			}
+ 		if (verifyLog)
+ 			fclose(verifyLog);
+ 		if (missLog)
+@@ -335,6 +347,9 @@ public:
+ 		aot_module_sync();	// the game module keeps its own copy of the RAM pointer
+ 		// a reset boots the BIOS again: the entry split starts over
+ 		entryFallbacks = 0;
++		belowFallbacks = 0;
++		for (auto& kv : fallbacks)
++			kv.second.afterEntry = 0;
+ 		entryBlockRuns = ~0ull;
+ 		ResetCache();
+ 	}
+@@ -504,13 +519,17 @@ private:
+ 	struct Fallback {
+ 		u32 hash = 0, size = 0, cycles = 0;
+ 		bool intr = false;
++		u64 afterEntry = 0;	// runs after the game entry
+ 	};
+ 	void runFallback(u32 pc, u32 fpu)
+ 	{
+ 		const bool inProgram = aot_game_in_program(pc);
++		const bool afterEntry = entryBlockRuns != ~0ull;
+ 		programFallbacks += inProgram;
+-		entryFallbacks += inProgram && entryBlockRuns != ~0ull;
++		entryFallbacks += inProgram && afterEntry;
++		belowFallbacks += afterEntry && (pc & 0x1FFFFFFF) < aot_game_info().progStart;
+ 		Fallback& fb = fallbacks[key(pc, fpu)];
++		fb.afterEntry += afterEntry;
+ 		if (fb.size == 0 || fnv1a(pc, fb.size) != fb.hash)
+ 		{
+ 			RuntimeBlockInfo rbi;
+@@ -665,7 +684,7 @@ private:
+ 	std::vector<u32> trace;
+ 	u64 verified = 0, mismatches = 0;
+ 	u64 blockRuns = 0, interpOps = 0, hashFails = 0, programFallbacks = 0;
+-	u64 entryFallbacks = 0, entryBlockRuns = ~0ull;	// blockRuns when pc first reached the game entry
++	u64 entryFallbacks = 0, belowFallbacks = 0, entryBlockRuns = ~0ull;	// blockRuns when pc first reached the game entry
+ 	u64 entryRuns() const { return entryBlockRuns == ~0ull ? 0 : blockRuns - entryBlockRuns; }
+ };
+ 
+@@ -708,3 +727,8 @@ std::pair<u64, u64> aot_program_fallbacks(Sh4Executor *ex)
+ {
+ 	return static_cast<Sh4AotExecutor *>(ex)->programFallbackCounts();
+ }
++
++u64 aot_below_program_fallbacks(Sh4Executor *ex)
++{
++	return static_cast<Sh4AotExecutor *>(ex)->belowProgramFallbacks();
++}
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+index 9f9afb6b..dca1a482 100644
+--- a/tests/src/AotStaticTest.cpp
++++ b/tests/src/AotStaticTest.cpp
+@@ -335,6 +335,7 @@ TEST(AotExecutorTest, FallbackHoldsTheBlockTimeForTimerReads)
+ }
+ 
+ std::pair<u64, u64> aot_program_fallbacks(Sh4Executor *ex);
++u64 aot_below_program_fallbacks(Sh4Executor *ex);
+ void aot_run_block(Sh4Executor *ex, const AotBlockEntry& e);
+ 
+ static void entryBlock(Sh4Context *ctx) { ctx->pc = 0x0C010010; }	// bra $; nop
+@@ -350,7 +351,7 @@ TEST(AotExecutorTest, ProgramFallbacksSplitAtTheGameEntry)
+ 	SetMemoryHandlers();
+ 	Sh4Context *ctx = &p_sh4rcb->cntx;
+ 	aot_game_set_info(0x0C010010, 0x0C010000, 0x0C020000);
+-	for (u32 a : { 0x0C010000u, 0x0C010010u })
++	for (u32 a : { 0x0C010000u, 0x0C010010u, 0x0C008000u })
+ 	{
+ 		addrspace::write16(a, 0xAFFE);	// bra $
+ 		addrspace::write16(a + 2, 0x0009);	// nop
+@@ -364,6 +365,8 @@ TEST(AotExecutorTest, ProgramFallbacksSplitAtTheGameEntry)
+ 	};
+ 	fallback(0x0C010000);
+ 	EXPECT_EQ(aot_program_fallbacks(ex), std::make_pair(u64{1}, u64{0}));
++	fallback(0x0C008000);	// below the program (BIOS code in low RAM): not counted before the entry
++	EXPECT_EQ(aot_below_program_fallbacks(ex), 0u);
+ 	fallback(0x0C010010);	// the BIOS's block at the entry address
+ 	EXPECT_EQ(aot_program_fallbacks(ex), std::make_pair(u64{2}, u64{0}));
+ 	// the game's block at the entry, through another mirror: compared as physical addresses
+@@ -371,9 +374,13 @@ TEST(AotExecutorTest, ProgramFallbacksSplitAtTheGameEntry)
+ 	fallback(0x0C010000);
+ 	fallback(0x0C010010);
+ 	EXPECT_EQ(aot_program_fallbacks(ex), std::make_pair(u64{4}, u64{2}));
++	fallback(0x8C008000);	// after the entry, through a mirror
++	EXPECT_EQ(aot_below_program_fallbacks(ex), 1u);
++	EXPECT_EQ(aot_program_fallbacks(ex), std::make_pair(u64{4}, u64{2}));
+ 	ex->Reset();
+ 	fallback(0x0C010000);
+ 	EXPECT_EQ(aot_program_fallbacks(ex), std::make_pair(u64{5}, u64{0}));
++	EXPECT_EQ(aot_below_program_fallbacks(ex), 0u);
+ 	ex->Term();
+ 	delete ex;
+ 	aot_ram_write_hook = nullptr;
+-- 
+2.56.0.windows.2
+

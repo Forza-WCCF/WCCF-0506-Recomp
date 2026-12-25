@@ -1,0 +1,262 @@
+From 705fe6572648a94d7b3830d6841bef480c251c95 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 23:08:50 +0100
+Subject: [PATCH] feat(aot): trace version 3 carries the device registers at
+ the snapshot
+
+The snapshot ends with a device block: the SB and PVR registers, CCN, INTC, DMAC and TMU (TCNT as a read at the next slice-end tick sees it), the SPG line of the last SPG event and the cycles from that tick to the next line's start. rt's free run loads it so interrupts pending at the snapshot fire.
+---
+ core/hw/pvr/spg.cpp               | 10 ++++++
+ core/hw/sh4/aot/aot_trace.cpp     | 49 +++++++++++++++++++++++++++-
+ core/hw/sh4/aot/aot_trace.h       | 10 ++++--
+ core/hw/sh4/modules/tmu.cpp       |  6 ++++
+ core/hw/sh4/sh4_sched.cpp         |  6 ++++
+ tests/CMakeLists.txt              |  1 +
+ tests/src/AotTraceDevicesTest.cpp | 54 +++++++++++++++++++++++++++++++
+ 7 files changed, 133 insertions(+), 3 deletions(-)
+ create mode 100644 tests/src/AotTraceDevicesTest.cpp
+
+diff --git a/core/hw/pvr/spg.cpp b/core/hw/pvr/spg.cpp
+index 3a1878e7..7425f680 100755
+--- a/core/hw/pvr/spg.cpp
++++ b/core/hw/pvr/spg.cpp
+@@ -100,6 +100,16 @@ void rescheduleSPG()
+ 	sh4_sched_request(vblank_schid, getNextSpgInterrupt());
+ }
+ 
++int sh4_sched_since_request(int id);
++
++// AOT trace snapshot (aot_trace.cpp): the scanline of the last SPG event and the cycles from now to the start of
++// the line after it. That line started clc_pvr_scanline cycles before the event's request.
++void spg_trace_state(u32& line, s64& nextLine)
++{
++	line = prv_cur_scanline;
++	nextLine = (s64)Line_Cycles - clc_pvr_scanline - sh4_sched_since_request(vblank_schid);
++}
++
+ static int spg_line_sched(int tag, int cycles, int jitter, void *arg)
+ {
+ 	clc_pvr_scanline += cycles + jitter;
+diff --git a/core/hw/sh4/aot/aot_trace.cpp b/core/hw/sh4/aot/aot_trace.cpp
+index 624a4c61..72d4da7f 100644
+--- a/core/hw/sh4/aot/aot_trace.cpp
++++ b/core/hw/sh4/aot/aot_trace.cpp
+@@ -5,6 +5,12 @@
+ #include "hw/sh4/sh4_mmr.h"
+ #include "hw/sh4/sh4_interpreter.h"
+ #include "hw/mem/addrspace.h"
++#include "hw/holly/sb.h"
++#include "hw/pvr/pvr_regs.h"
++#include "hw/sh4/modules/ccn.h"
++#include "hw/sh4/modules/dmac.h"
++#include "hw/sh4/modules/modules.h"
++#include "hw/sh4/sh4_sched.h"
+ #include <cstdlib>
+ #include <cstring>
+ #include <vector>
+@@ -162,7 +168,8 @@ void DYNACALL traceSq(u32 dst, Sh4Context *ctx)
+ void snapshot(u64 slice, u32 digest)
+ {
+ 	buf.insert(buf.end(), "WCCFTRC1", "WCCFTRC1" + 8);
+-	put<u32>(2);	// 2: the slice digest folds every context word before pc and fpscr (sh4_interpreter.cpp)
++	// 2: the slice digest folds every context word before pc and fpscr (sh4_interpreter.cpp); 3: the device block
++	put<u32>(3);
+ 	put<u32>(sizeof(Sh4Context));
+ 	put<u32>(RAM_SIZE);
+ 	put<u32>(ROM_SIZE);
+@@ -174,6 +181,7 @@ void snapshot(u64 slice, u32 digest)
+ 	fwrite(&mem_b[0], 1, RAM_SIZE, out);
+ 	for (u32 a = 0; a < ROM_SIZE; a += 4)
+ 		put<u32>(addrspace::read32(a));
++	aot_trace_put_devices(buf);
+ 	flush(true);
+ 	on = true;
+ 	pending = false;
+@@ -183,6 +191,45 @@ void snapshot(u64 slice, u32 digest)
+ 
+ } // namespace
+ 
++s64 tmu_trace_tcnt(u32 ch, u64 at);	// tmu.cpp
++void spg_trace_state(u32& line, s64& nextLine);	// spg.cpp
++
++void aot_trace_put_devices(std::vector<u8>& out)
++{
++	std::vector<std::pair<u32, u64>> regs;
++	for (u32 i = 0; i < 0x540; i++)
++		regs.emplace_back(SB_BASE + 4 * i, sb_regs[i]);
++	for (u32 a = 0x005F8000; a < 0x005FA000; a += 4)
++		regs.emplace_back(a, PvrReg(a, u32));
++	auto bank = [&](u32 base, const u32 *r, u32 n) {
++		for (u32 i = 0; i < n; i++)
++			regs.emplace_back(base + 4 * i, r[i]);
++	};
++	bank(0xFF000000, CCN, 18);
++	bank(0xFFD00000, INTC, 5);
++	bank(0xFFA00000, DMAC, 17);
++	bank(0xFFD80000, TMU, 12);
++	// the clock of the slice-end tick after this point, where rt's free run starts its devices
++	const u64 tick = sh4_sched_now64() + SH4_TIMESLICE;
++	for (u32 ch = 0; ch < 3; ch++)
++		regs[regs.size() - 12 + 3 + 3 * ch].second = (u64)tmu_trace_tcnt(ch, tick);	// TCNT0-2 at 0c, 18, 24
++	u32 line;
++	s64 nextLine;
++	spg_trace_state(line, nextLine);
++	regs.emplace_back(1, line);
++	regs.emplace_back(2, (u64)(nextLine - SH4_TIMESLICE));	// the tick runs SH4_TIMESLICE after this point
++	const u32 n = (u32)regs.size();
++	const u8 *p = (const u8 *)&n;
++	out.insert(out.end(), p, p + 4);
++	for (const auto& [a, v] : regs)
++	{
++		p = (const u8 *)&a;
++		out.insert(out.end(), p, p + 4);
++		p = (const u8 *)&v;
++		out.insert(out.end(), p, p + 8);
++	}
++}
++
+ bool aot_trace_enabled()
+ {
+ 	check();
+diff --git a/core/hw/sh4/aot/aot_trace.h b/core/hw/sh4/aot/aot_trace.h
+index a74fe238..dde14f74 100644
+--- a/core/hw/sh4/aot/aot_trace.h
++++ b/core/hw/sh4/aot/aot_trace.h
+@@ -5,13 +5,14 @@
+ //                            game program 0c020000-0c320000)
+ // VNBA_TRACE_SLICES=<n>      trace length in timeslices (default 60 s = 26785714)
+ //
+-// The snapshot (Sh4Context, RAM, boot ROM) is taken at a slice end; then every CPU access outside RAM
+-// and the boot ROM (interpreter handlers, game module host API, store queues), device writes to RAM,
++// The snapshot (Sh4Context, RAM, boot ROM, then the device block) is taken at a slice end; then every CPU access
++// outside RAM and the boot ROM (interpreter handlers, game module host API, store queues), device writes to RAM,
+ // scheduler changes and taken interrupts follow in CPU order. Set VNBA_SLICE_DIGEST too: the replay's
+ // digest lines continue the oracle's numbering.
+ #pragma once
+ #include "types.h"
+ #include "hw/sh4/sh4_if.h"
++#include <vector>
+ 
+ bool aot_trace_enabled();
+ void aot_trace_wrap_handlers();	// end of SetMemoryHandlers
+@@ -21,6 +22,11 @@ void aot_trace_ram(u32 dst, u32 size);	// a device wrote guest RAM
+ // strcpy of "--- COMPLETED---" at 0c01fd30 puts its NUL at 0c01fd40
+ inline void aot_trace_dimm_mailbox() { aot_trace_ram(0x0C01FC00, 0x144); }
+ void aot_trace_interrupt(u16 intEvn);	// UpdateINTC takes an interrupt
++// The snapshot's device block (trace version 3): u32 n, then n x (u32 address, u64 value): the SB registers
++// 005f6800-005f7cfc, the PVR registers 005f8000-005f9ffc, CCN, INTC, DMAC and TMU (TCNT as a read sees it,
++// signed), then two keys below 0x100: 1 = the SPG line of the last SPG event, 2 = signed cycles from the
++// snapshot's slice-end tick to the start of the line after it
++void aot_trace_put_devices(std::vector<u8>& out);
+ void aot_trace_slice(u64 slice, u32 digest);	// UpdateSystem_INTC entry, before the digest step
+ size_t aot_trace_tick_begin(u64 slice);	// around the scheduler tick of a slice end
+ void aot_trace_tick_end(size_t mark, int schedBefore);
+diff --git a/core/hw/sh4/modules/tmu.cpp b/core/hw/sh4/modules/tmu.cpp
+index 87e8cd0d..d0e4ee04 100644
+--- a/core/hw/sh4/modules/tmu.cpp
++++ b/core/hw/sh4/modules/tmu.cpp
+@@ -28,6 +28,12 @@ static s64 read_TMU_TCNTch(u32 ch) {
+ 	return tmu_ch_base[ch] - ((now() >> tmu_shift[ch]) & tmu_mask[ch]);
+ }
+ 
++// AOT trace snapshot (aot_trace.cpp): the count a TCNT read at cycle `at` sees, without the read's reload
++s64 tmu_trace_tcnt(u32 ch, u64 at)
++{
++	return tmu_ch_base[ch] - ((at >> tmu_shift[ch]) & tmu_mask[ch]);
++}
++
+ static void sched_chan_tick(int ch)
+ {
+ 	//schedule next interrupt
+diff --git a/core/hw/sh4/sh4_sched.cpp b/core/hw/sh4/sh4_sched.cpp
+index a9e62a8b..b8d73abc 100755
+--- a/core/hw/sh4/sh4_sched.cpp
++++ b/core/hw/sh4/sh4_sched.cpp
+@@ -139,6 +139,12 @@ void sh4_sched_request(int id, int cycles)
+ 	sh4_sched_ffts();
+ }
+ 
++// cycles since the last request of `id` (its callback or a reschedule): the AOT trace snapshot's SPG phase
++int sh4_sched_since_request(int id)
++{
++	return sh4_sched_now() - sch_list[id].start;
++}
++
+ bool sh4_sched_is_scheduled(int id)
+ {
+ 	return sch_list[id].end != -1;
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index efbc1c96..be9a7ed8 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -28,6 +28,7 @@ target_sources(${PROJECT_NAME} PRIVATE
+         src/AicaArmTest.cpp
+         src/Sh4InterpreterTest.cpp
+         src/AotStaticTest.cpp
++        src/AotTraceDevicesTest.cpp
+         src/SorterTest.cpp
+         src/TaHashTest.cpp
+         src/MmuTest.cpp
+diff --git a/tests/src/AotTraceDevicesTest.cpp b/tests/src/AotTraceDevicesTest.cpp
+new file mode 100644
+index 00000000..0dfe33c5
+--- /dev/null
++++ b/tests/src/AotTraceDevicesTest.cpp
+@@ -0,0 +1,54 @@
++// AOT trace version 3: the snapshot's device block carries the register state a free run in rt starts from (rt
++// reads it in rt/src/trace.rs and loads it in Machine::start_at).
++#include "gtest/gtest.h"
++#include "emulator.h"
++#include "hw/holly/sb.h"
++#include "hw/mem/addrspace.h"
++#include "hw/pvr/pvr_regs.h"
++#include "hw/sh4/aot/aot_trace.h"
++#include "hw/sh4/modules/ccn.h"
++#include "hw/sh4/modules/dmac.h"
++#include "hw/sh4/sh4_mmr.h"
++#include <cstring>
++#include <map>
++#include <vector>
++
++TEST(AotTraceDevicesTest, DeviceBlockRoundTrip)
++{
++	emu.init(DC_PLATFORM_NAOMI);
++	SB_ISTNRM = 0x17;
++	SB_IML6NRM = 0x10;
++	DMAC_SAR(2) = 0x0C001000;
++	PvrReg(SPG_LOAD_addr, u32) = 0x020C0359;
++	addrspace::write32(0xFFD80004, 0);	// TSTR: all stopped, so TCNT0 keeps the written count
++	addrspace::write32(0xFFD8000C, 1234);
++
++	std::vector<u8> out;
++	aot_trace_put_devices(out);
++
++	ASSERT_GE(out.size(), 4u);
++	u32 n;
++	memcpy(&n, out.data(), 4);
++	ASSERT_EQ(out.size(), 4 + 12 * (size_t)n);
++	EXPECT_EQ(n, 0x540u + 0x800 + 18 + 5 + 17 + 12 + 2);
++	std::map<u32, u64> regs;
++	std::vector<u32> order;
++	for (u32 i = 0; i < n; i++)
++	{
++		u32 a;
++		u64 v;
++		memcpy(&a, &out[4 + 12 * i], 4);
++		memcpy(&v, &out[8 + 12 * i], 8);
++		regs[a] = v;
++		order.push_back(a);
++	}
++	EXPECT_EQ(regs.size(), n) << "one entry per address";
++	EXPECT_EQ(regs[0x005F6900], 0x17u);	// ISTNRM
++	EXPECT_EQ(regs[0x005F6930], 0x10u);	// IML6NRM
++	EXPECT_EQ(regs[0xFFA00020], 0x0C001000u);	// DMAC SAR2
++	EXPECT_EQ(regs[0x005F80D8], 0x020C0359u);	// SPG_LOAD
++	EXPECT_EQ(regs[0xFFD8000C], 1234u);	// TCNT0
++	EXPECT_EQ(order[n - 2], 1u) << "SPG line key";
++	EXPECT_EQ(order[n - 1], 2u) << "SPG next-line key";
++	EXPECT_LT(regs[1], 1024u);
++}
+-- 
+2.56.0.windows.2
+

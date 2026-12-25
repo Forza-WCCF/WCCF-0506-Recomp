@@ -1,0 +1,31 @@
+From 4c4640b088627e55c4ae636b759f584de02e75b5 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:45:19 +0100
+Subject: [PATCH] fix(aot): trace the DIMM mailbox through the COMPLETED
+ string's NUL
+
+strcpy of the 16-character string at 0c01fd30 writes 0c01fd40; the M event now covers 0x144 bytes.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/sh4/aot/aot_trace.h | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+diff --git a/core/hw/sh4/aot/aot_trace.h b/core/hw/sh4/aot/aot_trace.h
+index e58909f3..a74fe238 100644
+--- a/core/hw/sh4/aot/aot_trace.h
++++ b/core/hw/sh4/aot/aot_trace.h
+@@ -17,8 +17,9 @@ bool aot_trace_enabled();
+ void aot_trace_wrap_handlers();	// end of SetMemoryHandlers
+ void aot_trace_wrap_sq();	// end of setSqwHandler
+ void aot_trace_ram(u32 dst, u32 size);	// a device wrote guest RAM
+-// NetDIMM / DIMM-board mailbox 0c01fc00-0c01fd3f: the board firmware stand-in pokes it with addrspace writes
+-inline void aot_trace_dimm_mailbox() { aot_trace_ram(0x0C01FC00, 0x140); }
++// NetDIMM / DIMM-board mailbox 0c01fc00-0c01fd43: the board firmware stand-in pokes it with addrspace writes;
++// strcpy of "--- COMPLETED---" at 0c01fd30 puts its NUL at 0c01fd40
++inline void aot_trace_dimm_mailbox() { aot_trace_ram(0x0C01FC00, 0x144); }
+ void aot_trace_interrupt(u16 intEvn);	// UpdateINTC takes an interrupt
+ void aot_trace_slice(u64 slice, u32 digest);	// UpdateSystem_INTC entry, before the digest step
+ size_t aot_trace_tick_begin(u64 slice);	// around the scheduler tick of a slice end
+-- 
+2.56.0.windows.2
+

@@ -1,0 +1,12 @@
+[package]
+name = "wccf-host"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-or-later"
+publish = false
+description = "Phase 2 spike: Flycast's libretro core inside one eframe (glow) window"
+
+[dependencies]
+eframe = { version = "0.37.0", default-features = false, features = ["glow", "default_fonts"] }
+libloading = "0.8"
+cpal = "0.18"

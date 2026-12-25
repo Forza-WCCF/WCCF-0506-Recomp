@@ -1,0 +1,510 @@
+From eae7ac761808a0391b8c46b34eec04c4dd0f6a33 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:48:48 +0100
+Subject: [PATCH] aot: switch-table seeder and a generator test on a program
+ image
+
+aot_switch_scan() finds the SHC jump tables (mova + indexed mov.b/w/l + braf, absolute
+mov.l + jmp, shll2 + braf stub tables) and lists their case targets for the generator's
+seed file: they are not stored as pointers and rarely follow an rts, so the static
+decoder missed them. Idioms as in dream-recomp's switch.cpp, with byte and word entries
+zero-extended only when an extu follows the load, the guard looked up past dead delay
+slots and through mov.w/mov.l literals, and unguarded tables sized by their extent.
+
+AotSwitchTest covers the idioms on hand-made code. AotStaticTest.GameImage runs the
+seeder and the whole generator on a program image named by WCCF_AOT_IMAGE (skipped
+otherwise) and checks every case target is a block start.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/sh4/CMakeLists.txt     |   1 +
+ core/hw/sh4/aot/aot_switch.cpp | 226 +++++++++++++++++++++++++++++++++
+ core/hw/sh4/aot/aot_switch.h   |  26 ++++
+ tests/CMakeLists.txt           |   1 +
+ tests/src/AotStaticTest.cpp    | 185 +++++++++++++++++++++++++++
+ 5 files changed, 439 insertions(+)
+ create mode 100644 core/hw/sh4/aot/aot_switch.cpp
+ create mode 100644 core/hw/sh4/aot/aot_switch.h
+ create mode 100644 tests/src/AotStaticTest.cpp
+
+diff --git a/core/hw/sh4/CMakeLists.txt b/core/hw/sh4/CMakeLists.txt
+index a29be41a..878aecb9 100644
+--- a/core/hw/sh4/CMakeLists.txt
++++ b/core/hw/sh4/CMakeLists.txt
+@@ -2,6 +2,7 @@ target_sources(${PROJECT_NAME} PRIVATE
+         dyna/aot_emit.cpp
+         aot/aot_executor.cpp
+         aot/aot_static.cpp
++        aot/aot_switch.cpp
+         aot/aot_game.cpp
+         aot/aot_module.cpp
+         dyna/blockmanager.cpp
+diff --git a/core/hw/sh4/aot/aot_switch.cpp b/core/hw/sh4/aot/aot_switch.cpp
+new file mode 100644
+index 00000000..1a2d04c2
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_switch.cpp
+@@ -0,0 +1,226 @@
++// Switch-table seeder for the AOT generator (see aot_switch.h).
++// Idioms as recovered by dream-recomp's translator/src/analysis/switch.cpp (GPL-2.0), with two
++// fixes found on a NAOMI GD title: byte entries are zero-extended only when an extu.b follows the
++// load (signed otherwise), and a table without a local constant guard is sized by its extent
++// (entries up to the first case target that lies after the table).
++#include "aot_switch.h"
++#include <algorithm>
++#include <climits>
++#include <cstdio>
++
++namespace {
++
++constexpr int LOAD_WINDOW = 8;	// instructions between the indexed load and the braf
++constexpr int MOVA_WINDOW = 6;	// between the mova and the load
++constexpr int GUARD_WINDOW = 24;	// between the bound check and the load
++constexpr int CONST_WINDOW = 12;	// between the bound constant and the check
++constexpr u32 MAX_CASES = 1024;
++constexpr u32 MAX_EXTENT = 256;
++constexpr u32 MAX_STUBS = 64;
++
++struct Scanner
++{
++	const std::function<u16(u32)>& rd;
++	u32 start, end;
++
++	bool valid(u32 t) const { return (t & 1) == 0 && t >= start && t < end; }
++	u8 rd8(u32 a) const { return (u8)(rd(a & ~1u) >> ((a & 1) * 8)); }
++	u32 rd32(u32 a) const { return rd(a) | ((u32)rd(a + 2) << 16); }
++
++	// Value loaded into reg by a constant load in [from - 2 * window, from), if any
++	bool constant(u32 from, int reg, u32& value) const
++	{
++		for (int i = 1; i <= CONST_WINDOW && from - 2 * i >= start; i++)
++		{
++			u32 p = from - 2 * i;
++			u16 o = rd(p);
++			if (((o >> 8) & 15) != reg)
++				continue;
++			switch (o >> 12)
++			{
++			case 0xE:	// mov #imm,Rn
++				value = (u32)(s32)(s8)(o & 0xff);
++				return true;
++			case 0x9:	// mov.w @(disp,pc),Rn
++				value = (u32)(s32)(s16)rd(p + 4 + (o & 0xff) * 2);
++				return true;
++			case 0xD:	// mov.l @(disp,pc),Rn
++				value = rd32((p & ~3u) + 4 + (o & 0xff) * 4);
++				return true;
++			}
++		}
++		return false;
++	}
++
++	// p is the delay slot of a branch that never falls through (bra, braf, jmp, rts, rte)
++	bool deadSlot(u32 p) const
++	{
++		if (p < start + 2)
++			return false;
++		u16 o = rd(p - 2);
++		return (o >> 12) == 0xA || (o & 0xF0FF) == 0x0023 || (o & 0xF0FF) == 0x402B || o == 0x000B || o == 0x002B;
++	}
++
++	// Case count from the cmp/hi|hs|gt|ge guarding the index, 0 when there is none nearby
++	u32 bound(u32 load) const
++	{
++		for (int i = 1; i <= GUARD_WINDOW && load - 2 * i >= start; i++)
++		{
++			u32 p = load - 2 * i;
++			if (deadSlot(p))
++			{
++				i++;	// the branch and its slot are not on the path to the load
++				continue;
++			}
++			u16 o = rd(p);
++			u16 kind = o & 0xF00F;
++			if (kind != 0x3006 && kind != 0x3002 && kind != 0x3007 && kind != 0x3003)
++				continue;
++			bool strict = kind == 0x3006 || kind == 0x3007;	// hi, gt: T when Rn > Rm
++			int rn = (o >> 8) & 15, rm = (o >> 4) & 15;
++			u32 c;
++			// constant in Rm: index > c (or >= c) is the default case
++			if (constant(p, rm, c))
++				return c < MAX_CASES ? (strict ? c + 1 : c) : 0;
++			// constant in Rn: c > index (or >= index) is in range
++			if (constant(p, rn, c))
++				return c <= MAX_CASES ? (strict ? c : c + 1) : 0;
++			return 0;
++		}
++		return 0;
++	}
++
++	bool stubTable(u32 site, AotSwitchTable& t) const
++	{
++		t.kind = 's';
++		for (u32 k = 0; k < MAX_STUBS; k++)
++		{
++			u32 slot = site + 4 + 4 * k;
++			if (slot + 4 > end)
++				break;
++			u16 o = rd(slot);
++			if ((o >> 12) != 0xA && o != 0x0009)	// bra disp / nop
++				break;
++			t.targets.push_back(slot);
++		}
++		return t.targets.size() >= 2;
++	}
++
++	bool table(u32 site, bool braf, AotSwitchTable& t) const
++	{
++		int reg = (rd(site) >> 8) & 15;
++		u32 scale = 1;
++		bool zeroExt = false;
++		u32 load = 0;
++		u16 loadOp = 0;
++		for (int i = 1; i <= LOAD_WINDOW && site - 2 * i >= start; i++)
++		{
++			u32 p = site - 2 * i;
++			u16 o = rd(p);
++			int n = (o >> 8) & 15, m = (o >> 4) & 15;
++			if (n != reg)
++				continue;
++			if ((o & 0xF00F) == 0x000C || (o & 0xF00F) == 0x000D || (o & 0xF00F) == 0x000E)
++			{
++				load = p;
++				loadOp = o;
++				break;
++			}
++			if ((o & 0xF00F) == 0x600C || (o & 0xF00F) == 0x600D)	// extu.b / extu.w Rm,Rn
++			{
++				zeroExt = true;
++				reg = m;
++			}
++			else if ((o & 0xF00F) == 0x6003)	// mov Rm,Rn
++				reg = m;
++			else if ((o & 0xF0FF) == 0x4000 || ((o & 0xF00F) == 0x300C && m == n))	// shll / add Rn,Rn
++				scale *= 2;
++			else if ((o & 0xF0FF) == 0x4008)	// shll2
++				scale *= 4;
++		}
++		if (load == 0)
++			return braf && rd(site - 2) == (0x4008 | (((rd(site) >> 8) & 15) << 8)) && stubTable(site, t);
++		u32 size = 1u << ((loadOp & 15) - 0xC);
++		if (!braf && size != 4)
++			return false;
++		u32 tbl = 0;
++		for (int i = 1; i <= MOVA_WINDOW && load - 2 * i >= start; i++)
++		{
++			u16 o = rd(load - 2 * i);
++			if ((o >> 8) == 0xC7)	// mova @(disp,pc),r0
++			{
++				tbl = ((load - 2 * i) & ~3u) + 4 + (o & 0xff) * 4;
++				break;
++			}
++		}
++		if (tbl == 0 || tbl < start || tbl >= end)
++			return false;
++		t.table = tbl;
++		t.kind = size == 1 ? 'b' : size == 2 ? 'w' : 'l';
++		auto target = [&](u32 i) -> u32 {
++			u32 a = tbl + i * size;
++			s32 v = size == 1 ? (zeroExt ? (s32)rd8(a) : (s32)(s8)rd8(a))
++					: size == 2 ? (zeroExt ? (s32)rd(a) : (s32)(s16)rd(a))
++					: (s32)rd32(a);
++			return braf ? site + 4 + (u32)v * scale : (u32)v;
++		};
++		u32 cases = bound(load);
++		if (cases != 0)
++		{
++			t.bounded = true;
++			for (u32 i = 0; i < cases; i++)
++			{
++				if (tbl + (i + 1) * size > end || !valid(target(i)))
++					return false;	// not a jump table after all
++				t.targets.push_back(target(i));
++			}
++			return true;
++		}
++		// no guard nearby: entries up to the first case target placed after the table
++		u32 limit = UINT_MAX;
++		for (u32 i = 0; i < MAX_EXTENT; i++)
++		{
++			u32 a = tbl + i * size;
++			if (a >= limit || a + size > end)
++				break;
++			u32 c = target(i);
++			if (!valid(c) || (c >= tbl && c < a + size))	// padding that points back into the table
++				break;
++			if (c >= tbl)
++				limit = std::min(limit, c);
++			t.targets.push_back(c);
++		}
++		return !t.targets.empty() && limit != UINT_MAX;
++	}
++};
++
++} // namespace
++
++std::vector<AotSwitchTable> aot_switch_scan(const std::function<u16(u32)>& read16, u32 start, u32 end)
++{
++	Scanner s{ read16, start & ~1u, end };
++	std::vector<AotSwitchTable> tables;
++	for (u32 a = s.start + 2; a + 2 <= end; a += 2)
++	{
++		u16 o = read16(a);
++		bool braf = (o & 0xF0FF) == 0x0023;
++		if (!braf && (o & 0xF0FF) != 0x402B)
++			continue;
++		AotSwitchTable t;
++		t.site = a;
++		if (s.table(a, braf, t))
++			tables.push_back(std::move(t));
++	}
++	return tables;
++}
++
++bool aot_switch_write_seeds(const char *path, const std::vector<AotSwitchTable>& tables)
++{
++	FILE *f = fopen(path, "w");
++	if (f == nullptr)
++		return false;
++	for (const AotSwitchTable& t : tables)
++		for (size_t i = 0; i < t.targets.size(); i++)
++			fprintf(f, "%08x switch %08x %c%s case %zu\n", t.targets[i], t.site, t.kind, t.bounded ? "" : " extent", i);
++	return fclose(f) == 0;
++}
+diff --git a/core/hw/sh4/aot/aot_switch.h b/core/hw/sh4/aot/aot_switch.h
+new file mode 100644
+index 00000000..699e0089
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_switch.h
+@@ -0,0 +1,26 @@
++// Switch-table seeder for the AOT generator: finds SHC jump tables in the program and lists
++// their case targets, which are neither stored as code pointers nor follow an rts, so the
++// static decoder (aot_static.cpp) would otherwise leave them to the interpreter.
++#pragma once
++#include "types.h"
++#include <functional>
++#include <vector>
++
++struct AotSwitchTable
++{
++	u32 site = 0;		// the braf / jmp
++	u32 table = 0;		// table address (0 for a stub table)
++	char kind = 0;		// 'b' byte, 'w' word, 'l' long offsets, 's' stub table (shll2; braf)
++	bool bounded = false;	// case count from a cmp/hi|hs guard; false = from the table's extent
++	std::vector<u32> targets;	// one per case, in case order
++};
++
++// Scans [start, end) for the switch idioms SHC emits:
++//   mova tbl,r0; mov.{b,w,l} @(r0,Rm),Rn; [extu.b|extu.w|shll|add Rn,Rn]; braf Rn
++//   mova tbl,r0; mov.l @(r0,Rm),Rn; jmp @Rn (absolute table)
++//   shll2 Rn; braf Rn (a table of 4-byte "bra; slot" stubs right after the delay slot)
++// Byte and word entries are signed unless an extu follows the load.
++std::vector<AotSwitchTable> aot_switch_scan(const std::function<u16(u32)>& read16, u32 start, u32 end);
++
++// Writes one "<target> switch <site> case <n>" line per case (the generator's seed file format).
++bool aot_switch_write_seeds(const char *path, const std::vector<AotSwitchTable>& tables);
+diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
+index b422f1b3..c1040a5a 100644
+--- a/tests/CMakeLists.txt
++++ b/tests/CMakeLists.txt
+@@ -27,6 +27,7 @@ target_sources(${PROJECT_NAME} PRIVATE
+         src/serialize_test.cpp
+         src/AicaArmTest.cpp
+         src/Sh4InterpreterTest.cpp
++        src/AotStaticTest.cpp
+         src/SorterTest.cpp
+         src/MmuTest.cpp
+         src/WinCEMmuTest.cpp
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+new file mode 100644
+index 00000000..cb4ae7cf
+--- /dev/null
++++ b/tests/src/AotStaticTest.cpp
+@@ -0,0 +1,185 @@
++// AOT generator tests: the switch seeder on hand-made code, and (when WCCF_AOT_IMAGE is set) the whole
++// generator on a program image the player extracted from their own game. Nothing from the image is
++// kept in the tests; its outputs go to WCCF_AOT_OUT.
++#include "gtest/gtest.h"
++#include "emulator.h"
++#include "hw/sh4/sh4_mem.h"
++#include "hw/sh4/aot/aot_game.h"
++#include "hw/sh4/aot/aot_static.h"
++#include "hw/sh4/aot/aot_switch.h"
++#include <cstdio>
++#include <cstdlib>
++#include <filesystem>
++#include <set>
++#include <string>
++#include <vector>
++
++namespace {
++
++constexpr u32 BASE = 0x0C020000;
++
++std::vector<AotSwitchTable> scan(const std::vector<u16>& code)
++{
++	auto rd = [&](u32 a) -> u16 { u32 i = (a - BASE) / 2; return i < code.size() ? code[i] : 0; };
++	return aot_switch_scan(rd, BASE, BASE + (u32)code.size() * 2);
++}
++
++void setEnv(const char *name, const char *value)
++{
++#ifdef _WIN32
++	_putenv_s(name, value);
++#else
++	setenv(name, value, 1);
++#endif
++}
++
++} // namespace
++
++// mov #3,r1; cmp/hi r1,r2; bt; mova; mov.b @(r0,r2),r1; extu.b r1,r1; braf r1 - entries >= 0x80 go forward
++TEST(AotSwitchTest, UnsignedByteTable)
++{
++	std::vector<u16> code = { 0xE103, 0x3216, 0x8900, 0xC702, 0x012C, 0x611C, 0x0123, 0x0009,
++			0x8404, 0xF010 };
++	code.resize(0x100, 0x0009);
++	auto t = scan(code);
++	ASSERT_EQ(t.size(), 1u);
++	EXPECT_EQ(t[0].site, BASE + 0xC);
++	EXPECT_EQ(t[0].kind, 'b');
++	EXPECT_TRUE(t[0].bounded);
++	EXPECT_EQ(t[0].targets, (std::vector<u32>{ BASE + 0x14, BASE + 0x94, BASE + 0x20, BASE + 0x100 }));
++}
++
++// mova; mov.b @(r0,r8),r1; braf r1 with no guard nearby: signed entries, sized by the first target after the table
++TEST(AotSwitchTest, SignedByteTableByExtent)
++{
++	std::vector<u16> code = { 0xC702, 0x018C, 0x0123, 0x0009, 0x0009, 0x0009, 0x0A08, 0x0CF8 };
++	code.resize(0x10, 0x0009);
++	auto t = scan(code);
++	ASSERT_EQ(t.size(), 1u);
++	EXPECT_EQ(t[0].kind, 'b');
++	EXPECT_FALSE(t[0].bounded);
++	EXPECT_EQ(t[0].targets, (std::vector<u32>{ BASE + 0x10, BASE + 0x12, BASE + 0x0, BASE + 0x14 }));
++}
++
++// bound from a mov.w literal; the cmp in the delay slot of the default "bra" is not the guard
++TEST(AotSwitchTest, WordTableGuardFromLiteral)
++{
++	std::vector<u16> code = { 0x910C, 0x3416, 0x8B01, 0xA000, 0x3BB2, 0xC702, 0x344C, 0x014D,
++			0x0123, 0x0009, 0x0010, 0xFFEC, 0x0020, 0x0030, 0x0002 };
++	code.resize(0x30, 0x0009);
++	auto t = scan(code);
++	ASSERT_EQ(t.size(), 1u);
++	EXPECT_EQ(t[0].kind, 'w');
++	EXPECT_TRUE(t[0].bounded);
++	EXPECT_EQ(t[0].targets, (std::vector<u32>{ BASE + 0x24, BASE + 0x0, BASE + 0x34 }));
++}
++
++// shll2 r9; braf r9; slot; then "bra; slot" stubs
++TEST(AotSwitchTest, StubTable)
++{
++	std::vector<u16> code = { 0x4908, 0x0923, 0x0009, 0xA000, 0x0009, 0xA000, 0x0009, 0x0009, 0x0009, 0xE000, 0xE000 };
++	auto t = scan(code);
++	ASSERT_EQ(t.size(), 1u);
++	EXPECT_EQ(t[0].kind, 's');
++	EXPECT_EQ(t[0].targets, (std::vector<u32>{ BASE + 0x6, BASE + 0xA, BASE + 0xE }));
++}
++
++// WCCF_AOT_IMAGE=<program image loaded at WCCF_AOT_BASE (default 0c020000)>, WCCF_AOT_ENTRY (default base + 0x1000),
++// WCCF_AOT_OUT=<dir for seeds.txt, dump.cpp, gen/>, optional WCCF_AOT_EXPECT=<file of "target ..." lines that must be
++// block starts>. Run alone (--gtest_filter=AotStaticTest.*): the executor choice is made once per process.
++TEST(AotStaticTest, GameImage)
++{
++	const char *image = getenv("WCCF_AOT_IMAGE");
++	const char *out = getenv("WCCF_AOT_OUT");
++	if (image == nullptr || out == nullptr)
++		GTEST_SKIP() << "WCCF_AOT_IMAGE / WCCF_AOT_OUT not set";
++	const u32 base = getenv("WCCF_AOT_BASE") ? strtoul(getenv("WCCF_AOT_BASE"), nullptr, 16) : BASE;
++	const u32 entry = getenv("WCCF_AOT_ENTRY") ? strtoul(getenv("WCCF_AOT_ENTRY"), nullptr, 16) : base + 0x1000;
++	const std::string dir = out;
++	const std::string seeds = dir + "/seeds.txt", dump = dir + "/dump.cpp", gen = dir + "/gen";
++	std::filesystem::create_directories(gen);
++	std::remove(dump.c_str());	// the dump is opened for append
++	setEnv("VNBA_AOT", "1");	// decode only: no dynarec page protection for the temporary blocks
++	setEnv("VNBA_AOT_DUMP", dump.c_str());
++	setEnv("VNBA_GENERATE", "1");
++	setEnv("VNBA_AOT_STATIC_PTR", "1");
++	setEnv("VNBA_AOT_STATIC_SZ1", "1");
++	setEnv("VNBA_AOT_STATIC_FUNCS", "1");
++
++	std::vector<u8> prog;
++	FILE *f = fopen(image, "rb");
++	ASSERT_NE(f, nullptr) << image;
++	u8 buf[65536];
++	for (size_t n; (n = fread(buf, 1, sizeof(buf), f)) > 0;)
++		prog.insert(prog.end(), buf, buf + n);
++	fclose(f);
++
++	emu.init(DC_PLATFORM_NAOMI);
++	ASSERT_LE((base & RAM_MASK) + prog.size(), (size_t)RAM_SIZE);
++	memcpy(&mem_b[base & RAM_MASK], prog.data(), prog.size());
++	const u32 end = base + (u32)prog.size();
++	aot_game_set_info(entry, base, end);
++
++	auto tables = aot_switch_scan([](u32 a) { return IReadMem16(a); }, base, end);
++	ASSERT_TRUE(aot_switch_write_seeds(seeds.c_str(), tables));
++	size_t cases = 0, extent = 0, stubs = 0;
++	for (const AotSwitchTable& t : tables)
++	{
++		cases += t.targets.size();
++		extent += !t.bounded && t.kind != 's';
++		stubs += t.kind == 's';
++	}
++
++	AotStaticStats st = aot_static_generate(seeds.c_str());
++	aot_dump_close();
++
++	std::set<u32> blocks;
++	size_t emitFailed = 0;
++	if (FILE *d = fopen(dump.c_str(), "r"))
++	{
++		char line[512];
++		while (fgets(line, sizeof(line), d) != nullptr)
++		{
++			unsigned va;
++			if (sscanf(line, "//@BLOCK %8x", &va) == 1)
++				blocks.insert(va);
++			else if (strncmp(line, "//! FAILED", 10) == 0)
++				emitFailed++;
++		}
++		fclose(d);
++	}
++	size_t missing = 0;
++	for (const AotSwitchTable& t : tables)
++		for (u32 a : t.targets)
++			if (blocks.count(a) == 0)
++			{
++				if (missing++ < 20)
++					printf("switch %08x: case target %08x is not a block start\n", t.site, a);
++			}
++	size_t expected = 0, expectedMissing = 0;
++	if (const char *ref = getenv("WCCF_AOT_EXPECT"))
++	{
++		FILE *e = fopen(ref, "r");
++		ASSERT_NE(e, nullptr) << ref;
++		unsigned a;
++		while (fscanf(e, "%x%*[^\n]", &a) == 1)
++		{
++			expected++;
++			if (blocks.count(a) == 0 && expectedMissing++ < 20)
++				printf("expected target %08x is not a block start\n", a);
++		}
++		fclose(e);
++	}
++	printf("AOT image: %u bytes at %08x, entry %08x\n", (unsigned)prog.size(), base, entry);
++	printf("AOT switch seeder: %zu tables (%zu sized by extent, %zu stub tables), %zu cases\n", tables.size(), extent, stubs, cases);
++	printf("AOT generator: %zu blocks (%zu SZ=1 variants) at %zu addresses, %zu undecodable, %zu not emitted; "
++			"seeds: %zu from file, %zu code pointers, %zu function starts\n",
++			st.blocks, st.fpuBlocks, st.addresses, st.undecodable, emitFailed, st.fileSeeds, st.ptrSeeds, st.funcSeeds);
++	printf("AOT block table: %zu distinct block addresses; switch targets missing %zu of %zu; expected targets missing %zu of %zu\n",
++			blocks.size(), missing, cases, expectedMissing, expected);
++	EXPECT_EQ(missing, 0u);
++	EXPECT_EQ(expectedMissing, 0u);
++	EXPECT_GT(st.blocks, 0u);
++	EXPECT_TRUE(aot_split_dump(dump.c_str(), gen.c_str(), 32));
++	emu.term();
++}
+-- 
+2.56.0.windows.2
+

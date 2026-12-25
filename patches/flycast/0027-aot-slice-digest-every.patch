@@ -1,0 +1,79 @@
+From f98f026ef668e648da018e2f3813de365fb16b5d Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 21:06:53 +0100
+Subject: [PATCH] feat(sh4): VNBA_SLICE_DIGEST_EVERY writes the unfolded slice
+ fields and the exception count
+
+---
+ core/hw/sh4/interpr/sh4_interpreter.cpp | 17 +++++++++++++++++
+ core/hw/sh4/sh4_interrupts.cpp          |  3 +++
+ 2 files changed, 20 insertions(+)
+
+diff --git a/core/hw/sh4/interpr/sh4_interpreter.cpp b/core/hw/sh4/interpr/sh4_interpreter.cpp
+index 9e28df82..ad2747e7 100644
+--- a/core/hw/sh4/interpr/sh4_interpreter.cpp
++++ b/core/hw/sh4/interpr/sh4_interpreter.cpp
+@@ -8,6 +8,7 @@
+ #include "../sh4_opcode_list.h"
+ #include "../sh4_core.h"
+ #include "../sh4_interrupts.h"
++#include "../sh4_mmr.h"
+ #include "hw/sh4/sh4_mem.h"
+ #include "../sh4_sched.h"
+ #include "../sh4_cache.h"
+@@ -181,6 +182,10 @@ static FILE *sliceDigestFile;
+ static bool sliceDigestChecked;
+ static u64 sliceCount;
+ static u32 sliceDigest = 2166136261u;
++// VNBA_SLICE_DIGEST_EVERY=<n>[,<last>]: also write the unfolded fields every n slices up to slice <last>, to name the
++// first differing slice and field; exc = Do_Exception calls so far / the last EXPEVT
++static u64 sliceDigestEvery, sliceDigestEveryLast = ~0ull;
++extern u64 sh4_exception_count;
+ static void sliceDigestStep()
+ {
+ 	u32 h = 2166136261u;
+@@ -191,6 +196,11 @@ static void sliceDigestStep()
+ 			Sh4cntx.fpscr.full };
+ 	for (u32 v : vals)
+ 		sliceDigest = (sliceDigest ^ v) * 16777619u;
++	if (sliceDigestFile != nullptr && sliceDigestEvery != 0 && sliceCount <= sliceDigestEveryLast
++			&& sliceCount % sliceDigestEvery == 0)
++		fprintf(sliceDigestFile, "%llu e pc=%08x cc=%d sched=%d ctx=%08x sr=%08x fpscr=%08x exc=%llu/%03x\n",
++				(unsigned long long)sliceCount, vals[0], (int)vals[1], (int)vals[2], h, vals[4], vals[5],
++				(unsigned long long)sh4_exception_count, CCN_EXPEVT);
+ 	if (sliceDigestFile != nullptr && (sliceCount & 4095) == 4095)
+ 	{
+ 		u64 rh = 1469598103934665603ull;
+@@ -212,6 +222,13 @@ int UpdateSystem_INTC()
+ 		sliceDigestChecked = true;
+ 		if (const char *p = getenv("VNBA_SLICE_DIGEST"))
+ 			sliceDigestFile = fopen(p, "w");
++		if (const char *p = getenv("VNBA_SLICE_DIGEST_EVERY"))
++		{
++			char *end;
++			sliceDigestEvery = strtoull(p, &end, 10);
++			if (*end == ',')
++				sliceDigestEveryLast = strtoull(end + 1, nullptr, 10);
++		}
+ 	}
+ 	aot_trace_slice(sliceCount, sliceDigest);
+ 	if (sliceDigestFile != nullptr || aot_trace_enabled())
+diff --git a/core/hw/sh4/sh4_interrupts.cpp b/core/hw/sh4/sh4_interrupts.cpp
+index 76758eec..a23c8c4e 100644
+--- a/core/hw/sh4/sh4_interrupts.cpp
++++ b/core/hw/sh4/sh4_interrupts.cpp
+@@ -199,8 +199,11 @@ static void Do_Interrupt(Sh4ExceptionCode intEvn)
+ 	debugger::subroutineCall();
+ }
+ 
++u64 sh4_exception_count;	// printed by VNBA_SLICE_DIGEST_EVERY
++
+ void Do_Exception(u32 epc, Sh4ExceptionCode expEvn)
+ {
++	sh4_exception_count++;
+ 	assert((expEvn >= Sh4Ex_TlbMissRead && expEvn <= Sh4Ex_SlotIllegalInstr)
+ 			|| expEvn == Sh4Ex_FpuDisabled || expEvn == Sh4Ex_SlotFpuDisabled || expEvn == Sh4Ex_UserBreak);
+ 	if (Sh4cntx.sr.BL != 0)
+-- 
+2.56.0.windows.2
+

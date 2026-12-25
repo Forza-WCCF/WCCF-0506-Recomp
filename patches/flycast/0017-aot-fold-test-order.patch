@@ -1,0 +1,73 @@
+From eb8675379b7a47dfedfb272bfc0621ca3f09ba1e Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 02:24:07 +0100
+Subject: [PATCH] test(aot): run the float-fold test before the executor tests
+
+aot_dump_enabled() caches its first answer and the executor tests ask it first; the test now sets VNBA_AOT_DUMP, not VNBA_AOT, so the executor choice of later tests stays unchanged.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ tests/src/AotStaticTest.cpp | 44 +++++++++++++++++++------------------
+ 1 file changed, 23 insertions(+), 21 deletions(-)
+
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+index d4a572ce..d066a5cf 100644
+--- a/tests/src/AotStaticTest.cpp
++++ b/tests/src/AotStaticTest.cpp
+@@ -88,6 +88,29 @@ TEST(AotSwitchTest, StubTable)
+ 	EXPECT_EQ(t[0].targets, (std::vector<u32>{ BASE + 0x6, BASE + 0xA, BASE + 0xE }));
+ }
+ 
++bool aot_dump_enabled();
++
++// AOT blocks run under the guest's FPSCR.RM/DN, which the block key ignores: the generator must not fold a float
++// op on constants in its own host mode. fldi1 fr0; fldi1 fr1; fadd fr1,fr0; rts; nop keeps its fadd.
++// aot_dump_enabled() caches its first answer: this test runs before the executor tests in this file.
++TEST(AotGeneratorTest, FloatOpsOnConstantsAreNotFolded)
++{
++	const std::string dump = (std::filesystem::temp_directory_path() / "wccf-aot-fold-test.cpp").string();
++	setEnv("VNBA_AOT_DUMP", dump.c_str());	// nothing is written: only the dynarec driver dumps
++	emu.init(DC_PLATFORM_NAOMI);
++	ASSERT_TRUE(aot_dump_enabled()) << "an earlier test asked aot_dump_enabled() without VNBA_AOT_DUMP";
++	const u16 code[] = { 0xF09D, 0xF19D, 0xF010, 0x000B, 0x0009 };
++	memcpy(&mem_b[BASE & RAM_MASK], code, sizeof(code));
++	RuntimeBlockInfo blk;
++	fpscr_t fpu{};
++	ASSERT_TRUE(blk.Setup(BASE, fpu));
++	bool fadd = false;
++	for (const shil_opcode& op : blk.oplist)
++		fadd |= op.op == shop_fadd;
++	EXPECT_TRUE(fadd);
++	emu.term();
++}
++
+ // WCCF_AOT_IMAGE=<program image loaded at WCCF_AOT_BASE (default 0c020000)>, WCCF_AOT_ENTRY (default base + 0x1000),
+ // WCCF_AOT_OUT=<dir for seeds.txt, dump.cpp, gen/>, optional WCCF_AOT_EXPECT=<file of "target ..." lines that must be
+ // block starts>. Run alone (--gtest_filter=AotStaticTest.*): the executor choice is made once per process.
+@@ -219,24 +242,3 @@ TEST(AotExecutorTest, BlockKeyIgnoresRoundingMode)
+ 	EXPECT_FALSE(aot_fpu_compatible(0x000001, 0x00100001));	// SZ=1
+ 	EXPECT_FALSE(aot_fpu_compatible(0x100001, 0x00000001));
+ }
+-
+-bool aot_dump_enabled();
+-
+-// AOT blocks run under the guest's FPSCR.RM/DN, which the block key ignores: the generator must not fold a float
+-// op on constants in its own host mode. fldi1 fr0; fldi1 fr1; fadd fr1,fr0; rts; nop keeps its fadd.
+-TEST(AotGeneratorTest, FloatOpsOnConstantsAreNotFolded)
+-{
+-	setEnv("VNBA_AOT", "1");	// decode only, and turns on aot_dump_enabled()
+-	emu.init(DC_PLATFORM_NAOMI);
+-	ASSERT_TRUE(aot_dump_enabled()) << "an earlier test decoded a block without VNBA_AOT";
+-	const u16 code[] = { 0xF09D, 0xF19D, 0xF010, 0x000B, 0x0009 };
+-	memcpy(&mem_b[BASE & RAM_MASK], code, sizeof(code));
+-	RuntimeBlockInfo blk;
+-	fpscr_t fpu{};
+-	ASSERT_TRUE(blk.Setup(BASE, fpu));
+-	bool fadd = false;
+-	for (const shil_opcode& op : blk.oplist)
+-		fadd |= op.op == shop_fadd;
+-	EXPECT_TRUE(fadd);
+-	emu.term();
+-}
+-- 
+2.56.0.windows.2
+

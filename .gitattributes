@@ -1,0 +1,3 @@
+# Lifted Flycast files stay byte-identical; format-patch signatures and context carry whitespace.
+*.patch -whitespace
+**/flycast/** -whitespace

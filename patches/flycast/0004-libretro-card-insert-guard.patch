@@ -1,0 +1,30 @@
+From ffa457bb7f9b3eec98cc4f4df69f5fc358ef19fb Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 21:08:23 +0100
+Subject: [PATCH] libretro: ignore a card insert while a card is inserted
+
+---
+ core/hw/naomi/card_reader.cpp | 7 +++++++
+ 1 file changed, 7 insertions(+)
+
+diff --git a/core/hw/naomi/card_reader.cpp b/core/hw/naomi/card_reader.cpp
+index 08af6e1c..8fd079dc 100644
+--- a/core/hw/naomi/card_reader.cpp
++++ b/core/hw/naomi/card_reader.cpp
+@@ -38,6 +38,13 @@ public:
+ 
+ 	void insertCard()
+ 	{
++#ifdef LIBRETRO
++		// a second insert would replace the card the game is using with a fresh blank one
++		if (cardInserted) {
++			INFO_LOG(NAOMI, "Card already inserted, insert ignored");
++			return;
++		}
++#endif
+ 		cardInserted = loadCard();
+ 		if (cardInserted)
+ 			INFO_LOG(NAOMI, "Card inserted");
+-- 
+2.56.0.windows.2
+

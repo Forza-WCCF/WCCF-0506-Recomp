@@ -1,0 +1,115 @@
+From 1846c83423261c63eb3eeae699d734f23e5310de Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 10:48:09 +0100
+Subject: [PATCH] fix(aot): verify mode takes the deferred interrupt before
+ comparing
+
+A block ending in an SR write that unmasks a pending interrupt defers it to aot_update_intc; the interpreter takes it inside the block. Take it on the AOT state before compare(), as a normal run does, so the two sides are compared after the same interrupt. Adds a test hook and a verify test.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/sh4/aot/aot_executor.cpp | 13 ++++++++-
+ tests/src/AotStaticTest.cpp      | 49 ++++++++++++++++++++++++++++++++
+ 2 files changed, 61 insertions(+), 1 deletion(-)
+
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+index 514838e7..6c82d313 100644
+--- a/core/hw/sh4/aot/aot_executor.cpp
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -273,6 +273,9 @@ public:
+ 		resetAotState();
+ 	}
+ 
++	// test hook: verify one block from the current context, return the mismatch count so far
++	u64 verifyOne(const AotBlockEntry& e) { verifyBlock(e); return mismatches; }
++
+ 	void Term() override
+ 	{
+ 		if (stats)
+@@ -557,7 +560,10 @@ private:
+ 			replayErrorMsg = "AOT made " + std::to_string(journalPos) + " accesses, interpreter " + std::to_string(journal.size());
+ 		}
+ 
+-		// 3. compare
++		// 3. compare. A block ending in an SR write defers its interrupt (aot_update_intc): take it now, as a
++		// normal run does at that point, so both sides are compared after the same interrupt.
++		if (intcPending && !replayError)
++			UpdateINTC();
+ 		std::string diff = compare(ref, *ctx);
+ 		verified++;
+ 		if (replayError || !diff.empty())
+@@ -653,3 +659,8 @@ Sh4Executor *Get_Sh4AotExecutor()
+ {
+ 	return new Sh4AotExecutor();
+ }
++
++u64 aot_verify_block(Sh4Executor *ex, const AotBlockEntry& e)
++{
++	return static_cast<Sh4AotExecutor *>(ex)->verifyOne(e);
++}
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+index d066a5cf..c1ae246d 100644
+--- a/tests/src/AotStaticTest.cpp
++++ b/tests/src/AotStaticTest.cpp
+@@ -3,6 +3,9 @@
+ // kept in the tests; its outputs go to WCCF_AOT_OUT.
+ #include "gtest/gtest.h"
+ #include "emulator.h"
++#include "hw/mem/addrspace.h"
++#include "hw/sh4/sh4_core.h"
++#include "hw/sh4/sh4_interrupts.h"
+ #include "hw/sh4/sh4_mem.h"
+ #include "hw/sh4/aot/aot_game.h"
+ #include "hw/sh4/aot/aot_runtime.h"
+@@ -242,3 +245,49 @@ TEST(AotExecutorTest, BlockKeyIgnoresRoundingMode)
+ 	EXPECT_FALSE(aot_fpu_compatible(0x000001, 0x00100001));	// SZ=1
+ 	EXPECT_FALSE(aot_fpu_compatible(0x100001, 0x00000001));
+ }
++
++u64 aot_verify_block(Sh4Executor *ex, const AotBlockEntry& e);
++
++namespace {
++// generated code for `ldc r1,sr` at 0c010000 (aot_emit.cpp: BET_StaticIntr); verifyEnd = the pc it stores
++u32 verifyEnd;
++void ldcSrBlock(Sh4Context *ctx)
++{
++	ctx->sr.setFull(ctx->r[1]);
++	UpdateSR();
++	ctx->pc = verifyEnd;
++	aot_update_intc();
++}
++} // namespace
++
++// Verify mode: the interpreter takes an interrupt that `ldc r1,sr` unmasks inside the block, the generated block
++// defers it to aot_update_intc. Not a mismatch; a wrong next pc still is (the interrupt saves it in spc).
++TEST(AotExecutorTest, VerifyTakesTheDeferredInterruptBeforeComparing)
++{
++	emu.init(DC_PLATFORM_NAOMI);
++	Sh4Executor *ex = Get_Sh4AotExecutor();
++	ex->Init();
++	Sh4Context *ctx = &p_sh4rcb->cntx;
++	addrspace::write16(0x0C010000, 0x410E);	// ldc r1,sr
++	const AotBlockEntry e{ 0x0C010000, 0, 0, 2, ldcSrBlock };
++	interrupts_reset();
++	SetInterruptPend(sh4_IRL_13);	// level 2
++	auto run = [&](u32 end) {
++		ctx->sr.setFull(0x600000F0);	// MD, RB, IMASK 15: masked
++		UpdateSR();
++		ctx->r[1] = 0x60000000;	// IMASK 0
++		ctx->vbr = 0x0C000000;
++		ctx->pc = 0x0C010000;
++		verifyEnd = end;
++		return aot_verify_block(ex, e);
++	};
++	EXPECT_EQ(run(0x0C010002), 0u);
++	EXPECT_EQ(ctx->pc, 0x0C000600u);	// continues from the interpreter's state
++	EXPECT_EQ(ctx->spc, 0x0C010002u);
++	EXPECT_EQ(run(0x0C010004), 1u);
++	ResetInterruptPend(sh4_IRL_13);
++	ex->Term();
++	delete ex;
++	aot_ram_write_hook = nullptr;
++	emu.term();
++}
+-- 
+2.56.0.windows.2
+

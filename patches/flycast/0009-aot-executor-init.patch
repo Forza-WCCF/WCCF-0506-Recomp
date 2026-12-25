@@ -1,0 +1,71 @@
+From 1e4b9836010421793bca9e7d752ba82815ad42fd Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 00:49:06 +0100
+Subject: [PATCH] aot: set up page tracking and the RAM view when the executor
+ starts
+
+Current Flycast never resets the SH-4 executor when a game loads, only on a soft reset, so
+resetAotState() never ran: pageLocked, pageGen and pageFaults stayed empty, ramMask 0 and
+aot_ram null in the core and the game module. The first precompiled block found in RAM then read
+pageLocked's null storage in lockPages() (a null access about 27 s in, as the game program
+starts). Init() now calls resetAotState(); the test fails on the old code.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/sh4/aot/aot_executor.cpp |  3 +++
+ tests/src/AotStaticTest.cpp      | 22 ++++++++++++++++++++++
+ 2 files changed, 25 insertions(+)
+
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+index 7a5e5474..aec9d208 100644
+--- a/core/hw/sh4/aot/aot_executor.cpp
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -252,6 +252,9 @@ public:
+ 		verify = getenv("VNBA_AOT_VERIFY") != nullptr;
+ 		if (const char *p = getenv("VNBA_AOT_VERIFY_LOG"))
+ 			verifyLog = fopen(p, "w");
++		// Flycast resets the executor only on a soft reset, never when a game loads: set up the RAM view,
++		// the page tracking and the module's RAM pointer here, before the first block runs.
++		resetAotState();
+ 	}
+ 
+ 	void Term() override
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+index cb4ae7cf..ba6ab93d 100644
+--- a/tests/src/AotStaticTest.cpp
++++ b/tests/src/AotStaticTest.cpp
+@@ -5,6 +5,8 @@
+ #include "emulator.h"
+ #include "hw/sh4/sh4_mem.h"
+ #include "hw/sh4/aot/aot_game.h"
++#include "hw/sh4/aot/aot_runtime.h"
++#include "hw/sh4/sh4_if.h"
+ #include "hw/sh4/aot/aot_static.h"
+ #include "hw/sh4/aot/aot_switch.h"
+ #include <cstdio>
+@@ -183,3 +185,23 @@ TEST(AotStaticTest, GameImage)
+ 	EXPECT_TRUE(aot_split_dump(dump.c_str(), gen.c_str(), 32));
+ 	emu.term();
+ }
++
++extern bool (*aot_ram_write_hook)(u32 addr);
++Sh4Executor *Get_Sh4AotExecutor();
++
++// The emulator never resets the executor when a game loads (only on a soft reset), so Init() alone
++// must set up the RAM view and the page tracking that the first precompiled block needs.
++TEST(AotExecutorTest, InitSetsUpRamWithoutReset)
++{
++	emu.init(DC_PLATFORM_NAOMI);
++	aot_ram = nullptr;
++	Sh4Executor *ex = Get_Sh4AotExecutor();
++	ex->Init();
++	EXPECT_NE(aot_ram, nullptr);
++	EXPECT_EQ(aot_ram_mask, RAM_MASK);
++	EXPECT_NE(aot_ram_write_hook, nullptr);
++	ex->Term();
++	delete ex;
++	aot_ram_write_hook = nullptr;
++	emu.term();
++}
+-- 
+2.56.0.windows.2
+

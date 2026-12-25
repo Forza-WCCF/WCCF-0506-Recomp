@@ -1,0 +1,53 @@
+From 049c304d94d77453aceb3d5c79f63564228e190a Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:08:51 +0100
+Subject: [PATCH 2/2] libretro: build with MSVC (PATH_MAX, retro_strdup__,
+ os_DebugBreak)
+
+---
+ shell/libretro/libretro.cpp | 7 +++++++
+ shell/libretro/oslib.cpp    | 3 +++
+ 2 files changed, 10 insertions(+)
+
+diff --git a/shell/libretro/libretro.cpp b/shell/libretro/libretro.cpp
+index fe0c3dc5..33b82a00 100644
+--- a/shell/libretro/libretro.cpp
++++ b/shell/libretro/libretro.cpp
+@@ -33,6 +33,11 @@
+ 
+ #include <sys/stat.h>
+ #include <file/file_path.h>
++#ifdef _MSC_VER
++#include <compat/msvc.h> // PATH_MAX
++// libretro-common maps strdup to retro_strdup__ under MSVC; the vendored subset lacks compat_posix_string.c
++extern "C" char *retro_strdup__(const char *orig) { return _strdup(orig); }
++#endif
+ #include <streams/file_stream.h>
+ 
+ #include <libretro.h>
+@@ -3706,6 +3711,8 @@ void fatal_error(const char* text, ...)
+ 	//exit(-1);
+ #ifdef __SWITCH__
+ 	svcExitProcess();
++#elif defined(_MSC_VER)
++	std::abort();
+ #else
+ 	__builtin_trap();
+ #endif
+diff --git a/shell/libretro/oslib.cpp b/shell/libretro/oslib.cpp
+index 87c41a8f..e934dba7 100644
+--- a/shell/libretro/oslib.cpp
++++ b/shell/libretro/oslib.cpp
+@@ -23,6 +23,9 @@
+ #ifndef _WIN32
+ #include <unistd.h>
+ #endif
++#ifdef _MSC_VER
++#include <compat/msvc.h> // PATH_MAX
++#endif
+ 
+ const char *retro_get_system_directory();
+ 
+-- 
+2.56.0.windows.2
+

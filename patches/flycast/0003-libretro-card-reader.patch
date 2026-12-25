@@ -1,0 +1,86 @@
+From da793de21b25f9a2f32a9afaa2f8ad2eb3e32529 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:34:18 +0100
+Subject: [PATCH] libretro: card sensor on NAOMI_UP_KEY, keep P2 UP for the
+ WCCF reader, edge-trigger card insert
+
+---
+ core/hw/naomi/card_reader.cpp | 13 ++++++++++---
+ shell/libretro/libretro.cpp   | 13 +++++++++++--
+ 2 files changed, 21 insertions(+), 5 deletions(-)
+
+diff --git a/core/hw/naomi/card_reader.cpp b/core/hw/naomi/card_reader.cpp
+index ec493d95..08af6e1c 100644
+--- a/core/hw/naomi/card_reader.cpp
++++ b/core/hw/naomi/card_reader.cpp
+@@ -654,6 +654,13 @@ static std::unique_ptr<CardReaderWriter> cardReader;
+ 
+ #define HWLOG(...) DEBUG_LOG(NAOMI, __VA_ARGS__)
+ 
++#ifdef LIBRETRO
++// libretro passes kcode to JVS unmapped (maple_jvs.cpp), so the sensor is the NAOMI bit there
++constexpr u32 CARD_SENSOR_KEY = NAOMI_UP_KEY;
++#else
++constexpr u32 CARD_SENSOR_KEY = DC_DPAD_UP;
++#endif
++
+ // WCCF, Dragon Treasure IC card reader/writer (Saxa HW210), hooked to the SH4 SCIF port
+ class SaxaHW210 : public CardReaderWriter, public SerialPort::Pipe
+ {
+@@ -663,7 +670,7 @@ public:
+ 	}
+ 	~SaxaHW210() override {
+ 		SCIFSerialPort::Instance().setPipe(nullptr);
+-		kcode[1] |= DC_DPAD_UP;
++		kcode[1] |= CARD_SENSOR_KEY;
+ 	}
+ 
+ 	void write(u8 b) override
+@@ -882,7 +889,7 @@ public:
+ 		cardExpired = false;
+ 		memset(cardData[0], 0, CARD_SZ);
+ 		memset(cardData[1], 0, CARD_SZ);
+-		kcode[1] |= DC_DPAD_UP;
++		kcode[1] |= CARD_SENSOR_KEY;
+ 	}
+ 
+ protected:
+@@ -902,7 +909,7 @@ protected:
+ 				initCard(1);
+ 			}
+ 		}
+-		kcode[1] &= ~DC_DPAD_UP; // card sensor
++		kcode[1] &= ~CARD_SENSOR_KEY; // card sensor
+ 		return true;
+ 	}
+ 
+diff --git a/shell/libretro/libretro.cpp b/shell/libretro/libretro.cpp
+index 33b82a00..d7948b40 100644
+--- a/shell/libretro/libretro.cpp
++++ b/shell/libretro/libretro.cpp
+@@ -3036,11 +3036,20 @@ static void UpdateInputStateNaomi(u32 port)
+ 							|| allow_service_buttons)
+ 						setDeviceButtonStateFromBitmap(ret, port, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_R3);
+ 					break;
++				case RETRO_DEVICE_ID_JOYPAD_UP:
++					// WCCF: P2 UP is the card reader's sensor (card_reader.cpp), not a frontend button
++					if (!(haveCardReader && port == 1 && settings.content.gameId.substr(0, 4) == "WCCF"))
++						setDeviceButtonStateFromBitmap(ret, port, RETRO_DEVICE_JOYPAD, id);
++					break;
+ 				case RETRO_DEVICE_ID_JOYPAD_L:
+ 					if (haveCardReader)
+ 					{
+-						 if (ret & (1 << RETRO_DEVICE_ID_JOYPAD_L))
+-							 card_reader::insertCard(port);
++						// insert on the press edge, as standalone does (maple_if.cpp)
++						static bool card_key_down[4];
++						bool down = ret & (1 << RETRO_DEVICE_ID_JOYPAD_L);
++						if (down && !card_key_down[port])
++							card_reader::insertCard(port);
++						card_key_down[port] = down;
+ 					}
+ 					else
+ 						setDeviceButtonStateFromBitmap(ret, port, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_L);
+-- 
+2.56.0.windows.2
+

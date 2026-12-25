@@ -1,0 +1,62 @@
+From 60d803d78955edfcebf42470b283e993f345d1c5 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 02:19:42 +0100
+Subject: [PATCH] fix(aot): write the interpreter's memory-op count in the
+ trace header
+
+Sh4Cycles::memOps is cleared only at CPU reset and changes the cycle charge of memory ops; rt-core starts its count from the header word that was 0 (rt-core RT_MEMOPS for older traces).
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/sh4/aot/aot_trace.cpp | 3 ++-
+ core/hw/sh4/sh4_cycles.h      | 1 +
+ core/hw/sh4/sh4_interpreter.h | 1 +
+ 3 files changed, 4 insertions(+), 1 deletion(-)
+
+diff --git a/core/hw/sh4/aot/aot_trace.cpp b/core/hw/sh4/aot/aot_trace.cpp
+index c57bcd01..624a4c61 100644
+--- a/core/hw/sh4/aot/aot_trace.cpp
++++ b/core/hw/sh4/aot/aot_trace.cpp
+@@ -3,6 +3,7 @@
+ #include "aot_runtime.h"
+ #include "hw/sh4/sh4_mem.h"
+ #include "hw/sh4/sh4_mmr.h"
++#include "hw/sh4/sh4_interpreter.h"
+ #include "hw/mem/addrspace.h"
+ #include <cstdlib>
+ #include <cstring>
+@@ -167,7 +168,7 @@ void snapshot(u64 slice, u32 digest)
+ 	put<u32>(ROM_SIZE);
+ 	put<u64>(slice);
+ 	put<u32>(digest);
+-	put<u32>(0);
++	put<u32>(Sh4Interpreter::Instance != nullptr ? (u32)Sh4Interpreter::Instance->memOps() : 0);	// rt-core RT_MEMOPS
+ 	put(Sh4cntx);
+ 	flush(true);
+ 	fwrite(&mem_b[0], 1, RAM_SIZE, out);
+diff --git a/core/hw/sh4/sh4_cycles.h b/core/hw/sh4/sh4_cycles.h
+index 246a1bd4..5d7070a5 100644
+--- a/core/hw/sh4/sh4_cycles.h
++++ b/core/hw/sh4/sh4_cycles.h
+@@ -30,6 +30,7 @@ public:
+ 	void init(Sh4Context *ctx) {
+ 		this->ctx = ctx;
+ 	}
++	int memOpCount() const { return memOps; }	// for the AOT trace snapshot (rt-core replay)
+ 
+ 	void executeCycles(u16 op)
+ 	{
+diff --git a/core/hw/sh4/sh4_interpreter.h b/core/hw/sh4/sh4_interpreter.h
+index 1206143e..20126107 100644
+--- a/core/hw/sh4/sh4_interpreter.h
++++ b/core/hw/sh4/sh4_interpreter.h
+@@ -17,6 +17,7 @@ public:
+ 	void ExecuteDelayslot();
+ 	void ExecuteDelayslot_RTE();
+ 	Sh4Context *getContext() { return ctx; }
++	int memOps() const { return sh4cycles.memOpCount(); }
+ 
+ 	static Sh4Interpreter *Instance;
+ 
+-- 
+2.56.0.windows.2
+

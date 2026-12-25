@@ -1,0 +1,25 @@
+# wccf420e (ver. 4.20, 2005-2006): what the extractor writes and where each part loads.
+# Addresses and sizes only; produce the files with tools/naomi-gd-extract from your own disc and security PIC.
+platform: naomi            # header board name "NAOMI"; BIOS set "naomi" in Flycast's game list
+cpu: sh4-le
+disc: cdv-10027            # GD-ROM image name in Flycast/MAME sets
+pic: 317-0456-exp
+program_file: ROM.BIN      # 0x18353018 bytes, DES-ECB, key from the PIC
+images:
+  - file: game_0C020000.bin
+    rom_offset: 0x0
+    ram_address: 0x0c020000
+    length: 0x300000
+    entry: 0x0c021000
+    sha256: 71321dbd1f4a82d08476b262854cd020513a4f65b2b9637ff3e827009a8c6ba1
+  - file: test_0C020000.bin
+    rom_offset: 0x300000
+    ram_address: 0x0c020000
+    length: 0x80000
+    entry: 0x0c020000
+    sha256: 51a13c66f34f1b0481dc9d0aa81891a7beb7e253e5de275337372a6228754c47
+decrypted_image_sha256: 149a5e53d75bf209041028148bd6db4c605a1cc6e27a6b47b12152a42a115ba6
+encrypted_file_crc32: 8D44E9EF
+rom_file_system:
+  table_offset: 0x3f0000   # "ROM FILE SYSTEM" header, 478 entries of 128 bytes, offsets in 64 KB blocks
+  first_data_block: 0x38

@@ -1,0 +1,172 @@
+From f69aa812dd5eff95f6fe2ae9c26f26d0f8672cb1 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 02:19:32 +0100
+Subject: [PATCH] fix(aot): verify mode journals store-queue data and keeps the
+ QACR handler
+
+A CCN_QACR write in the interpreter pass re-pointed doSqWrite past the journal, and the pass restored the pre-block handler afterwards. Store-queue flushes now carry a hash of their 32 bytes, pass 2 applies the block's store-queue stores to the context, compare() covers sq_buffer, code-page reads are no longer optional (the generator folds no read), pass 2 restores the host rounding mode and catches an exception from the AOT block.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/sh4/aot/aot_executor.cpp | 77 +++++++++++++++++++-------------
+ 1 file changed, 47 insertions(+), 30 deletions(-)
+
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+index f5a91ab7..8dff7e54 100644
+--- a/core/hw/sh4/aot/aot_executor.cpp
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -84,11 +84,17 @@ struct Access {
+ 	u32 size;	// 1,2,4,8 or 32 for a store-queue flush
+ 	u64 value;
+ 	bool write;
+-	bool optional;	// read from the block's own code pages: may have been constant-folded
+ };
++// store-queue flushes are journaled with a hash of the 32 bytes they send
++inline u32 sqHash(u32 a, const Sh4Context *c)
++{
++	const u8 *d = c->sq_buffer[(a >> 5) & 1].data;
++	u32 h = 2166136261u;
++	for (int i = 0; i < 32; i++)
++		h = (h ^ d[i]) * 16777619u;
++	return h;
++}
+ std::vector<Access> journal;
+-u32 codePageLo, codePageHi;
+-inline bool inCodePages(u32 a) { return (a >> 12) >= codePageLo && (a >> 12) <= codePageHi; }
+ size_t journalPos;
+ bool replayError;
+ std::string replayErrorMsg;
+@@ -98,15 +104,25 @@ ReadMem8Func realRead8; ReadMem16Func realRead16; ReadMem32Func realRead32; Read
+ WriteMem8Func realWrite8; WriteMem16Func realWrite16; WriteMem32Func realWrite32; WriteMem64Func realWrite64;
+ SQWriteFunc *realSqWrite;
+ 
+-u8 DYNACALL recRead8(u32 a) { u8 v = realRead8(a); journal.push_back({a, 1, v, false, 1 <= 4 && inCodePages(a)}); return v; }
+-u16 DYNACALL recRead16(u32 a) { u16 v = realRead16(a); journal.push_back({a, 2, v, false, 2 <= 4 && inCodePages(a)}); return v; }
+-u32 DYNACALL recRead32(u32 a) { u32 v = realRead32(a); journal.push_back({a, 4, v, false, 4 <= 4 && inCodePages(a)}); return v; }
+-u64 DYNACALL recRead64(u32 a) { u64 v = realRead64(a); journal.push_back({a, 8, v, false, 8 <= 4 && inCodePages(a)}); return v; }
+-void DYNACALL recWrite8(u32 a, u8 v) { journal.push_back({a, 1, v, true, false}); realWrite8(a, v); }
+-void DYNACALL recWrite16(u32 a, u16 v) { journal.push_back({a, 2, v, true, false}); realWrite16(a, v); }
+-void DYNACALL recWrite32(u32 a, u32 v) { journal.push_back({a, 4, v, true, false}); realWrite32(a, v); }
+-void DYNACALL recWrite64(u32 a, u64 v) { journal.push_back({a, 8, v, true, false}); realWrite64(a, v); }
+-void DYNACALL recSqWrite(u32 a, Sh4Context *c) { journal.push_back({a, 32, 0, true, false}); realSqWrite(a, c); }
++// The generator folds no read (ssa.cpp, aot_dump_enabled), so every interpreter read is one the AOT block must make.
++u8 DYNACALL recRead8(u32 a) { u8 v = realRead8(a); journal.push_back({a, 1, v, false}); return v; }
++u16 DYNACALL recRead16(u32 a) { u16 v = realRead16(a); journal.push_back({a, 2, v, false}); return v; }
++u32 DYNACALL recRead32(u32 a) { u32 v = realRead32(a); journal.push_back({a, 4, v, false}); return v; }
++u64 DYNACALL recRead64(u32 a) { u64 v = realRead64(a); journal.push_back({a, 8, v, false}); return v; }
++void DYNACALL recSqWrite(u32 a, Sh4Context *c) { journal.push_back({a, 32, sqHash(a, c), true}); realSqWrite(a, c); }
++// a CCN_QACR write re-points doSqWrite (setSqwHandler): keep journaling store-queue flushes through the new handler
++inline void keepSqRecording()
++{
++	if (Sh4cntx.doSqWrite != recSqWrite)
++	{
++		realSqWrite = Sh4cntx.doSqWrite;
++		Sh4cntx.doSqWrite = recSqWrite;
++	}
++}
++void DYNACALL recWrite8(u32 a, u8 v) { journal.push_back({a, 1, v, true}); realWrite8(a, v); keepSqRecording(); }
++void DYNACALL recWrite16(u32 a, u16 v) { journal.push_back({a, 2, v, true}); realWrite16(a, v); keepSqRecording(); }
++void DYNACALL recWrite32(u32 a, u32 v) { journal.push_back({a, 4, v, true}); realWrite32(a, v); keepSqRecording(); }
++void DYNACALL recWrite64(u32 a, u64 v) { journal.push_back({a, 8, v, true}); realWrite64(a, v); keepSqRecording(); }
+ 
+ void replayFail(const char *what, u32 addr, u32 size, u64 value)
+ {
+@@ -133,7 +149,7 @@ void DYNACALL repWrite8(u32 a, u8 v) { aot_replay_write(a, 1, v); }
+ void DYNACALL repWrite16(u32 a, u16 v) { aot_replay_write(a, 2, v); }
+ void DYNACALL repWrite32(u32 a, u32 v) { aot_replay_write(a, 4, v); }
+ void DYNACALL repWrite64(u32 a, u64 v) { aot_replay_write(a, 8, v); }
+-void DYNACALL repSqWrite(u32 a, Sh4Context *) { aot_replay_write(a, 32, 0); }
++void DYNACALL repSqWrite(u32 a, Sh4Context *c) { aot_replay_write(a, 32, sqHash(a, c)); }
+ 
+ void setMemHandlers(int mode)
+ {
+@@ -170,19 +186,8 @@ void aot_bios_read(u32) {}
+ u8 *aot_ram;
+ u32 aot_ram_mask;
+ 
+-static void skipOptional(u32 addr, u32 size, bool write)
+-{
+-	// skip constant-folded literal reads the AOT code didn't perform
+-	while (journalPos < journal.size() && journal[journalPos].optional
+-			&& (write || journal[journalPos].addr != addr || journal[journalPos].size != size))
+-		journalPos++;
+-}
+-
+ u64 aot_replay_read(u32 addr, u32 size)
+ {
+-	skipOptional(addr, size, false);
+-	if (inCodePages(addr) && size <= 4 && (journalPos >= journal.size() || journal[journalPos].addr != addr))
+-		return size == 1 ? realRead8(addr) : size == 2 ? realRead16(addr) : realRead32(addr);
+ 	if (journalPos >= journal.size() || journal[journalPos].write || journal[journalPos].addr != addr || journal[journalPos].size != size)
+ 	{
+ 		replayFail("AOT read", addr, size, 0);
+@@ -196,7 +201,10 @@ u64 aot_replay_read(u32 addr, u32 size)
+ 
+ void aot_replay_write(u32 addr, u32 size, u64 value)
+ {
+-	skipOptional(addr, size, true);
++	// the store queues are CPU state (pass 1 wrote them through the handlers): keep the AOT block's data for
++	// the flush hash and compare()
++	if ((addr >> 26) == 0x38 && size <= 8)
++		memcpy(&Sh4cntx.sq_buffer[(addr >> 5) & 1].data[addr & 31], &value, size);
+ 	if (journalPos >= journal.size() || !journal[journalPos].write || journal[journalPos].addr != addr
+ 			|| journal[journalPos].size != size || journal[journalPos].value != value)
+ 	{
+@@ -505,8 +513,6 @@ private:
+ 
+ 		// 1. reference: interpreter
+ 		journal.clear();
+-		codePageLo = e.vaddr >> 12;
+-		codePageHi = (e.vaddr + e.size - 1) >> 12;
+ 		setMemHandlers(1);
+ 		ctx->doSqWrite = recSqWrite;
+ 		try {
+@@ -521,18 +527,23 @@ private:
+ 
+ 		// 2. AOT, replaying the journal
+ 		memcpy(ctx, &snap, sizeof(Sh4Context));
++		ctx->restoreHostRoundingMode();	// pass 1 left the host mode of the block's last FPSCR write
+ 		setMemHandlers(2);
+ 		ctx->doSqWrite = repSqWrite;
+ 		journalPos = 0;
+ 		replayError = false;
+ 		intcPending = false;
+ 		aot_verify_replay = true;
+-		e.fn(ctx);
++		try {
++			e.fn(ctx);
++		} catch (...) {
++			// the interpreter ran the block without an exception: report it, continue from the reference
++			replayError = true;
++			replayErrorMsg = "AOT block threw";
++		}
+ 		aot_verify_replay = false;
+ 		setMemHandlers(0);
+ 		ctx->doSqWrite = realSqWrite;
+-		while (journalPos < journal.size() && journal[journalPos].optional)
+-			journalPos++;
+ 		if (!replayError && journalPos != journal.size())
+ 		{
+ 			replayError = true;
+@@ -568,6 +579,7 @@ private:
+ 		int cycles = ctx->cycle_counter;
+ 		memcpy(ctx, &ref, sizeof(Sh4Context));
+ 		ctx->cycle_counter = cycles;
++		ctx->restoreHostRoundingMode();
+ 		if (intcPending)
+ 			UpdateINTC();
+ 	}
+@@ -593,6 +605,11 @@ private:
+ 		cmp("dbr", a.dbr, b.dbr); cmp("vbr", a.vbr, b.vbr); cmp("pr", a.pr, b.pr); cmp("fpul", a.fpul, b.fpul);
+ 		cmp("pc", a.pc, b.pc); cmp("sr", a.sr.status, b.sr.status); cmp("T", a.sr.T, b.sr.T);
+ 		cmp("fpscr", a.fpscr.full, b.fpscr.full);
++		for (int i = 0; i < 16; i++) {
++			u32 x, y;
++			memcpy(&x, &a.sq_buffer[i / 8].data[i % 8 * 4], 4); memcpy(&y, &b.sq_buffer[i / 8].data[i % 8 * 4], 4);
++			snprintf(buf, sizeof(buf), "sq%d", i); std::string n = buf; cmp(n.c_str(), x, y);
++		}
+ 		return d;
+ 	}
+ 
+-- 
+2.56.0.windows.2
+

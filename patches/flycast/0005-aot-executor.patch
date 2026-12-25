@@ -1,0 +1,2116 @@
+From 00fe5147e999154dae843cc81cf44fb1d78651b4 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 19:48:37 +0100
+Subject: [PATCH] aot: executor and generator from Virtua Tennis Recompiled
+
+Moved from Virtua-Tennis---Recompilation (GPL-2.0, base 1b63c8a): the AOT executor
+(Sh4AotExecutor, page-directory dispatch, cycle-exact interpreter fallback, RAM page
+tracking, lockstep verify mode), the SHIL to C++ emitter, the static generator and the
+game module interface, plus the hook lines in the driver, block manager, SSA optimizer,
+canonical ops and emulator init.
+
+Left out: the boot snapshot, widescreen, cheats, pokes/peek/profiling and the product
+launcher. Changed: Reset() without the hard flag (current Flycast), MSVC fallback for the
+branch hints, the module is wccf_game.dll, aot_game_set_info() for offline generation,
+aot_static_generate() returns its counts, and the stats print the program's own
+interpreted blocks.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/emulator.cpp                  |  13 +-
+ core/hw/sh4/CMakeLists.txt         |  20 +
+ core/hw/sh4/aot/aot_dll_api.h      |  51 +++
+ core/hw/sh4/aot/aot_dll_shim.cpp   |  64 +++
+ core/hw/sh4/aot/aot_executor.cpp   | 628 +++++++++++++++++++++++++++++
+ core/hw/sh4/aot/aot_game.cpp       |  74 ++++
+ core/hw/sh4/aot/aot_game.h         |  30 ++
+ core/hw/sh4/aot/aot_module.cpp     | 152 +++++++
+ core/hw/sh4/aot/aot_prelude.h      |  27 ++
+ core/hw/sh4/aot/aot_runtime.h      |  92 +++++
+ core/hw/sh4/aot/aot_static.cpp     | 311 ++++++++++++++
+ core/hw/sh4/aot/aot_static.h       |  14 +
+ core/hw/sh4/aot/aot_table_stub.cpp |   3 +
+ core/hw/sh4/dyna/aot_canon_reg.h   |  11 +
+ core/hw/sh4/dyna/aot_emit.cpp      | 338 ++++++++++++++++
+ core/hw/sh4/dyna/blockmanager.cpp  |   4 +
+ core/hw/sh4/dyna/driver.cpp        |  10 +-
+ core/hw/sh4/dyna/shil_canonical.h  |  10 +-
+ core/hw/sh4/dyna/ssa.cpp           |   6 +-
+ core/hw/sh4/sh4_interpreter.h      |   3 +-
+ 20 files changed, 1853 insertions(+), 8 deletions(-)
+ create mode 100644 core/hw/sh4/aot/aot_dll_api.h
+ create mode 100644 core/hw/sh4/aot/aot_dll_shim.cpp
+ create mode 100644 core/hw/sh4/aot/aot_executor.cpp
+ create mode 100644 core/hw/sh4/aot/aot_game.cpp
+ create mode 100644 core/hw/sh4/aot/aot_game.h
+ create mode 100644 core/hw/sh4/aot/aot_module.cpp
+ create mode 100644 core/hw/sh4/aot/aot_prelude.h
+ create mode 100644 core/hw/sh4/aot/aot_runtime.h
+ create mode 100644 core/hw/sh4/aot/aot_static.cpp
+ create mode 100644 core/hw/sh4/aot/aot_static.h
+ create mode 100644 core/hw/sh4/aot/aot_table_stub.cpp
+ create mode 100644 core/hw/sh4/dyna/aot_canon_reg.h
+ create mode 100644 core/hw/sh4/dyna/aot_emit.cpp
+
+diff --git a/core/emulator.cpp b/core/emulator.cpp
+index 85f564e7..602d705b 100644
+--- a/core/emulator.cpp
++++ b/core/emulator.cpp
+@@ -576,7 +576,15 @@ void Emulator::init(int platform)
+ 	else
+ #endif
+ 		INFO_LOG(INTERPRETER, "Using Interpreter");
+-	interpreter = Get_Sh4Interpreter();
++	extern bool aot_executor_enabled();
++	if (aot_executor_enabled())
++	{
++		extern Sh4Executor *Get_Sh4AotExecutor();
++		interpreter = Get_Sh4AotExecutor();
++		INFO_LOG(INTERPRETER, "Using AOT recompiled executor");
++	}
++	else
++		interpreter = Get_Sh4Interpreter();
+ 	interpreter->Init();
+ 	state = Init;
+ }
+@@ -584,7 +592,8 @@ void Emulator::init(int platform)
+ Sh4Executor *Emulator::getSh4Executor()
+ {
+ #if FEAT_SHREC != DYNAREC_NONE
+-	if(config::DynarecEnabled)
++	extern bool aot_executor_enabled();
++	if(config::DynarecEnabled && !aot_executor_enabled())
+ 		return recompiler;
+ 	else
+ #endif
+diff --git a/core/hw/sh4/CMakeLists.txt b/core/hw/sh4/CMakeLists.txt
+index e1125886..a29be41a 100644
+--- a/core/hw/sh4/CMakeLists.txt
++++ b/core/hw/sh4/CMakeLists.txt
+@@ -1,4 +1,9 @@
+ target_sources(${PROJECT_NAME} PRIVATE
++        dyna/aot_emit.cpp
++        aot/aot_executor.cpp
++        aot/aot_static.cpp
++        aot/aot_game.cpp
++        aot/aot_module.cpp
+         dyna/blockmanager.cpp
+         dyna/blockmanager.h
+         dyna/decoder.cpp
+@@ -53,3 +58,18 @@ target_sources(${PROJECT_NAME} PRIVATE
+         sh4_sched.cpp
+         sh4_sched.h
+         storeq.cpp)
++
++# AOT executor (adapted from Virtua Tennis Recompiled): blocks come from the game module (a DLL the
++# player builds from their own image); FLYCAST_AOT_DIR links generated units in instead (developer builds).
++set(FLYCAST_AOT_DIR "" CACHE PATH "Directory with generated AOT translation units")
++if(FLYCAST_AOT_DIR)
++	file(GLOB FLYCAST_AOT_SOURCES "${FLYCAST_AOT_DIR}/aot_gen_*.cpp")
++	if(MSVC)
++		set_source_files_properties(${FLYCAST_AOT_SOURCES} PROPERTIES COMPILE_OPTIONS "/O2;/w;/bigobj")
++	else()
++		set_source_files_properties(${FLYCAST_AOT_SOURCES} PROPERTIES COMPILE_OPTIONS "-fno-strict-aliasing;-O2;-w")
++	endif()
++	target_sources(${PROJECT_NAME} PRIVATE ${FLYCAST_AOT_SOURCES})
++else()
++	target_sources(${PROJECT_NAME} PRIVATE aot/aot_table_stub.cpp)
++endif()
+diff --git a/core/hw/sh4/aot/aot_dll_api.h b/core/hw/sh4/aot/aot_dll_api.h
+new file mode 100644
+index 00000000..5ff6a5c0
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_dll_api.h
+@@ -0,0 +1,51 @@
++// Interface between the engine (Flycast, distributable, contains no game code) and the game module
++// (wccf_game.dll / libwccf_game.so) that every player builds from their own game image. The module only contains the recompiled SH-4 blocks.
++#pragma once
++#include "aot_runtime.h"
++#include "hw/sh4/sh4_opcode_list.h"
++#include "hw/sh4/sh4_interrupts.h"
++#include "hw/sh4/sh4_rom.h"
++#include <cstddef>
++
++#define VNBA_GAME_API_VERSION 1
++
++struct AotHostApi
++{
++	u32 version;
++	u32 contextSize;	// sizeof(Sh4Context): both sides must be built from the same headers
++	// data
++	u8 *ram;
++	u32 ramMask;
++	OpCallFP **opPtr;	// 0x10000 entries
++	const f32_x2 *sinTable;	// 0x10000 entries
++	// functions
++	u8 (DYNACALL *read8)(u32);
++	u16 (DYNACALL *read16)(u32);
++	u32 (DYNACALL *read32)(u32);
++	u64 (DYNACALL *read64)(u32);
++	void (DYNACALL *write8)(u32, u8);
++	void (DYNACALL *write16)(u32, u16);
++	void (DYNACALL *write32)(u32, u32);
++	void (DYNACALL *write64)(u32, u64);
++	void (*doException)(u32, Sh4ExceptionCode);
++	bool (*updateSR)();
++	void (DYNACALL *updateFPSCR)(Sh4Context *);
++	void (*updateIntc)();
++	void (*biosRead)(u32);
++	u64 (*replayRead)(u32, u32);
++	void (*replayWrite)(u32, u32, u64);
++};
++
++// Exported by the game module. Returns the block table (sorted by vaddr) or nullptr if the
++// host is incompatible.
++typedef const AotBlockEntry *(*VnbaGameInitFn)(const AotHostApi *host, size_t *count);
++#define VNBA_GAME_INIT_SYMBOL "vnba_game_init"
++
++// romsets the game module was built for (written by the builder into the data folder)
++#define VNBA_GAME_LIST "vt_games.txt"
++
++#ifdef _WIN32
++#define VNBA_GAME_MODULE "wccf_game.dll"
++#else
++#define VNBA_GAME_MODULE "libwccf_game.so"
++#endif
+diff --git a/core/hw/sh4/aot/aot_dll_shim.cpp b/core/hw/sh4/aot/aot_dll_shim.cpp
+new file mode 100644
+index 00000000..0936f799
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_dll_shim.cpp
+@@ -0,0 +1,64 @@
++// Compiled only into the game module (wccf_game.dll). Provides the engine symbols the generated
++// blocks refer to, forwarding them to the host engine through AotHostApi.
++#include "aot_dll_api.h"
++#include "hw/mem/addrspace.h"
++#include "hw/sh4/sh4_core.h"
++
++#ifdef _WIN32
++#define VNBA_EXPORT extern "C" __declspec(dllexport)
++#else
++#define VNBA_EXPORT extern "C" __attribute__((visibility("default")))
++#endif
++
++static AotHostApi host;
++
++u8 *aot_ram;
++u32 aot_ram_mask;
++bool aot_verify_replay;	// lockstep verification is not available with the game module
++bool aot_bios_read_watch;
++OpCallFP *OpPtr[0x10000];
++f32_x2 sin_table[0x10000];
++
++u64 aot_replay_read(u32 addr, u32 size) { return host.replayRead(addr, size); }
++void aot_replay_write(u32 addr, u32 size, u64 value) { host.replayWrite(addr, size, value); }
++void aot_update_intc() { host.updateIntc(); }
++void aot_bios_read(u32 a) { host.biosRead(a); }
++void Do_Exception(u32 epc, Sh4ExceptionCode expEvn) { host.doException(epc, expEvn); }
++bool UpdateSR() { return host.updateSR(); }
++void DYNACALL Sh4Context::UpdateFPSCR(Sh4Context *ctx) { host.updateFPSCR(ctx); }
++
++namespace addrspace
++{
++template<typename T> T DYNACALL readt(u32 addr)
++{
++	if constexpr (sizeof(T) == 1)
++		return (T)host.read8(addr);
++	else if constexpr (sizeof(T) == 2)
++		return (T)host.read16(addr);
++	else if constexpr (sizeof(T) == 4)
++		return (T)host.read32(addr);
++	else
++		return (T)host.read64(addr);
++}
++template u8 DYNACALL readt<u8>(u32 addr);
++template u16 DYNACALL readt<u16>(u32 addr);
++u32 DYNACALL read32(u32 addr) { return host.read32(addr); }
++u64 DYNACALL read64(u32 addr) { return host.read64(addr); }
++void DYNACALL write8(u32 addr, u8 data) { host.write8(addr, data); }
++void DYNACALL write16(u32 addr, u16 data) { host.write16(addr, data); }
++void DYNACALL write32(u32 addr, u32 data) { host.write32(addr, data); }
++void DYNACALL write64(u32 addr, u64 data) { host.write64(addr, data); }
++}
++
++VNBA_EXPORT const AotBlockEntry *vnba_game_init(const AotHostApi *api, size_t *count)
++{
++	if (api == nullptr || api->version != VNBA_GAME_API_VERSION || api->contextSize != sizeof(Sh4Context))
++		return nullptr;
++	host = *api;
++	aot_ram = api->ram;
++	aot_ram_mask = api->ramMask;
++	memcpy(OpPtr, api->opPtr, sizeof(OpPtr));
++	memcpy(sin_table, api->sinTable, sizeof(sin_table));
++	*count = aot_block_count;
++	return aot_blocks;
++}
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+new file mode 100644
+index 00000000..7a5e5474
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -0,0 +1,628 @@
++// SH-4 executor that runs ahead-of-time recompiled blocks (generated C++),
++// falling back to the interpreter one instruction at a time for any PC that
++// has no precompiled block. No JIT is involved.
++//
++// Environment:
++//   VNBA_AOT=1            select this executor
++//   VNBA_AOT_MISSES=path  write the set of PCs that needed the interpreter
++//   VNBA_AOT_STATS=1      print block/fallback statistics on exit
++//   VNBA_AOT_VERIFY=1     run every block on the interpreter too and compare (VNBA_AOT_VERIFY_LOG=path)
++//
++// Adapted from Virtua Tennis Recompiled (GPL-2.0); product code (boot snapshot, widescreen, pokes,
++// profiling) left out.
++#include "aot_runtime.h"
++#include "aot_game.h"
++#include "hw/sh4/sh4_interpreter.h"
++#include "hw/sh4/sh4_core.h"
++#include "hw/sh4/sh4_interrupts.h"
++#include "hw/sh4/sh4_sched.h"
++#include "hw/sh4/sh4_mem.h"
++#include "debug/gdb_server.h"
++#include <unordered_map>
++#include <memory>
++#include <deque>
++#include <algorithm>
++#include <map>
++#include <chrono>
++#include <unordered_set>
++#include <vector>
++#include <cstdlib>
++#include <cstdio>
++#include <cstring>
++#include <string>
++#include "hw/sh4/sh4_opcode_list.h"
++#include "hw/sh4/dyna/blockmanager.h"
++
++int UpdateSystem_INTC();
++void aot_dump_block(RuntimeBlockInfo *block);
++void bm_LockPage(u32 addr, u32 size);
++void bm_UnlockPage(u32 addr, u32 size);
++extern bool (*aot_ram_write_hook)(u32 addr);
++
++namespace {
++
++constexpr u32 FPU_MASK = 0x00180003;
++
++// All precompiled versions (any fpu config) of the blocks starting at one guest address.
++struct Slot {
++	std::vector<const AotBlockEntry *> versions;
++	const AotBlockEntry *cur = nullptr;	// version matching guest memory, valid while gen matches
++	u32 gen = 0;
++};
++
++// RAM page tracking (4 KB pages): a generation counter that changes whenever the page is
++// written after a block in it was verified. Pages written too often stay unlocked and
++// their blocks are hash-checked on every execution (like the dynarec's block checks).
++constexpr u32 AOT_PAGE_SHIFT = 12;
++constexpr u32 MAX_PAGE_FAULTS = 32;
++std::vector<u32> pageGen;
++std::vector<u16> pageFaults;
++std::vector<bool> pageLocked;
++u32 ramMask;
++bool trackPages;
++
++void bmLock(u32 addr);
++void bmUnlock(u32 addr);
++
++u32 fnv1a(u32 addr, u32 size)
++{
++	u32 h = 2166136261u;
++	for (u32 i = 0; i < size; i += 2)
++	{
++		u16 op = IReadMem16(addr + i);
++		h = (h ^ (op & 0xff)) * 16777619u;
++		h = (h ^ (op >> 8)) * 16777619u;
++	}
++	return h;
++}
++
++inline u64 key(u32 vaddr, u32 fpu) { return ((u64)fpu << 32) | vaddr; }
++
++// ---- lockstep verification journal ----
++struct Access {
++	u32 addr;
++	u32 size;	// 1,2,4,8 or 32 for a store-queue flush
++	u64 value;
++	bool write;
++	bool optional;	// read from the block's own code pages: may have been constant-folded
++};
++std::vector<Access> journal;
++u32 codePageLo, codePageHi;
++inline bool inCodePages(u32 a) { return (a >> 12) >= codePageLo && (a >> 12) <= codePageHi; }
++size_t journalPos;
++bool replayError;
++std::string replayErrorMsg;
++bool intcPending;
++
++ReadMem8Func realRead8; ReadMem16Func realRead16; ReadMem32Func realRead32; ReadMem64Func realRead64;
++WriteMem8Func realWrite8; WriteMem16Func realWrite16; WriteMem32Func realWrite32; WriteMem64Func realWrite64;
++SQWriteFunc *realSqWrite;
++
++u8 DYNACALL recRead8(u32 a) { u8 v = realRead8(a); journal.push_back({a, 1, v, false, 1 <= 4 && inCodePages(a)}); return v; }
++u16 DYNACALL recRead16(u32 a) { u16 v = realRead16(a); journal.push_back({a, 2, v, false, 2 <= 4 && inCodePages(a)}); return v; }
++u32 DYNACALL recRead32(u32 a) { u32 v = realRead32(a); journal.push_back({a, 4, v, false, 4 <= 4 && inCodePages(a)}); return v; }
++u64 DYNACALL recRead64(u32 a) { u64 v = realRead64(a); journal.push_back({a, 8, v, false, 8 <= 4 && inCodePages(a)}); return v; }
++void DYNACALL recWrite8(u32 a, u8 v) { journal.push_back({a, 1, v, true, false}); realWrite8(a, v); }
++void DYNACALL recWrite16(u32 a, u16 v) { journal.push_back({a, 2, v, true, false}); realWrite16(a, v); }
++void DYNACALL recWrite32(u32 a, u32 v) { journal.push_back({a, 4, v, true, false}); realWrite32(a, v); }
++void DYNACALL recWrite64(u32 a, u64 v) { journal.push_back({a, 8, v, true, false}); realWrite64(a, v); }
++void DYNACALL recSqWrite(u32 a, Sh4Context *c) { journal.push_back({a, 32, 0, true, false}); realSqWrite(a, c); }
++
++void replayFail(const char *what, u32 addr, u32 size, u64 value)
++{
++	if (replayError)
++		return;
++	replayError = true;
++	char buf[256];
++	if (journalPos < journal.size())
++	{
++		const Access& e = journal[journalPos];
++		snprintf(buf, sizeof(buf), "%s %08x/%u=%llx, interpreter did %s %08x/%u=%llx (#%zu)", what, addr, size,
++				(unsigned long long)value, e.write ? "write" : "read", e.addr, e.size, (unsigned long long)e.value, journalPos);
++	}
++	else
++		snprintf(buf, sizeof(buf), "%s %08x/%u=%llx beyond interpreter journal (%zu)", what, addr, size, (unsigned long long)value, journal.size());
++	replayErrorMsg = buf;
++}
++
++u8 DYNACALL repRead8(u32 a) { return (u8)aot_replay_read(a, 1); }
++u16 DYNACALL repRead16(u32 a) { return (u16)aot_replay_read(a, 2); }
++u32 DYNACALL repRead32(u32 a) { return (u32)aot_replay_read(a, 4); }
++u64 DYNACALL repRead64(u32 a) { return aot_replay_read(a, 8); }
++void DYNACALL repWrite8(u32 a, u8 v) { aot_replay_write(a, 1, v); }
++void DYNACALL repWrite16(u32 a, u16 v) { aot_replay_write(a, 2, v); }
++void DYNACALL repWrite32(u32 a, u32 v) { aot_replay_write(a, 4, v); }
++void DYNACALL repWrite64(u32 a, u64 v) { aot_replay_write(a, 8, v); }
++void DYNACALL repSqWrite(u32 a, Sh4Context *) { aot_replay_write(a, 32, 0); }
++
++void setMemHandlers(int mode)
++{
++	if (mode == 0) {
++		ReadMem8 = realRead8; ReadMem16 = realRead16; ReadMem32 = realRead32; ReadMem64 = realRead64;
++		WriteMem8 = realWrite8; WriteMem16 = realWrite16; WriteMem32 = realWrite32; WriteMem64 = realWrite64;
++	} else if (mode == 1) {
++		ReadMem8 = recRead8; ReadMem16 = recRead16; ReadMem32 = recRead32; ReadMem64 = recRead64;
++		WriteMem8 = recWrite8; WriteMem16 = recWrite16; WriteMem32 = recWrite32; WriteMem64 = recWrite64;
++	} else {
++		ReadMem8 = repRead8; ReadMem16 = repRead16; ReadMem32 = repRead32; ReadMem64 = repRead64;
++		WriteMem8 = repWrite8; WriteMem16 = repWrite16; WriteMem32 = repWrite32; WriteMem64 = repWrite64;
++	}
++}
++
++bool aotRamWrite(u32 addr)
++{
++	u32 page = (addr & ramMask) >> AOT_PAGE_SHIFT;
++	if (page >= pageLocked.size() || !pageLocked[page])
++		return false;
++	pageLocked[page] = false;
++	pageGen[page]++;
++	if (pageFaults[page] < 0xffff)
++		pageFaults[page]++;
++	bm_UnlockPage(page << AOT_PAGE_SHIFT, 1 << AOT_PAGE_SHIFT);
++	return true;
++}
++
++} // namespace
++
++bool aot_verify_replay;
++bool aot_bios_read_watch;
++void aot_bios_read(u32) {}
++u8 *aot_ram;
++u32 aot_ram_mask;
++
++static void skipOptional(u32 addr, u32 size, bool write)
++{
++	// skip constant-folded literal reads the AOT code didn't perform
++	while (journalPos < journal.size() && journal[journalPos].optional
++			&& (write || journal[journalPos].addr != addr || journal[journalPos].size != size))
++		journalPos++;
++}
++
++u64 aot_replay_read(u32 addr, u32 size)
++{
++	skipOptional(addr, size, false);
++	if (inCodePages(addr) && size <= 4 && (journalPos >= journal.size() || journal[journalPos].addr != addr))
++		return size == 1 ? realRead8(addr) : size == 2 ? realRead16(addr) : realRead32(addr);
++	if (journalPos >= journal.size() || journal[journalPos].write || journal[journalPos].addr != addr || journal[journalPos].size != size)
++	{
++		replayFail("AOT read", addr, size, 0);
++		// best effort: serve the value if the next entry is a read of the same size
++		if (journalPos < journal.size() && !journal[journalPos].write && journal[journalPos].size == size)
++			return journal[journalPos++].value;
++		return 0;
++	}
++	return journal[journalPos++].value;
++}
++
++void aot_replay_write(u32 addr, u32 size, u64 value)
++{
++	skipOptional(addr, size, true);
++	if (journalPos >= journal.size() || !journal[journalPos].write || journal[journalPos].addr != addr
++			|| journal[journalPos].size != size || journal[journalPos].value != value)
++	{
++		replayFail("AOT write", addr, size, value);
++		if (journalPos < journal.size() && journal[journalPos].write)
++			journalPos++;
++		return;
++	}
++	journalPos++;
++}
++
++void aot_update_intc()
++{
++	if (aot_verify_replay)
++		intcPending = true;
++	else
++		UpdateINTC();
++}
++
++class Sh4AotExecutor : public Sh4Interpreter
++{
++	using super = Sh4Interpreter;
++public:
++	void Init() override
++	{
++		super::Init();
++		// direct-mapped dispatch: page directory (vaddr >> 12) -> 2048 slot pointers per page
++		pageDir.clear();
++		pageDir.resize(1u << 20);
++		size_t blockCount;
++		const AotBlockEntry *blocks = aot_table(blockCount);
++		for (size_t i = 0; i < blockCount; i++)
++		{
++			const AotBlockEntry& e = blocks[i];
++			if (e.fn == nullptr)
++				continue;
++			std::unique_ptr<Slot *[]>& page = pageDir[e.vaddr >> 12];
++			if (!page)
++				page.reset(new Slot *[2048]());
++			Slot *& sp = page[(e.vaddr & 0xfff) >> 1];
++			if (sp == nullptr)
++			{
++				slots.emplace_back();
++				sp = &slots.back();
++			}
++			sp->versions.push_back(&e);
++		}
++		INFO_LOG(DYNAREC, "AOT executor: %zu precompiled blocks at %zu addresses", blockCount, slots.size());
++		trackPages = getenv("VNBA_AOT_NOPROTECT") == nullptr;
++		if (const char *p = getenv("VNBA_AOT_MISSES"))
++			missLog = fopen(p, "w");
++		stats = getenv("VNBA_AOT_STATS") != nullptr;
++		verify = getenv("VNBA_AOT_VERIFY") != nullptr;
++		if (const char *p = getenv("VNBA_AOT_VERIFY_LOG"))
++			verifyLog = fopen(p, "w");
++	}
++
++	void Term() override
++	{
++		if (stats)
++		{
++			fprintf(stderr, "AOT stats: %llu block runs, %llu interpreted ops, %zu distinct miss PCs, %llu hash failures, %llu verified, %llu mismatches\n",
++					(unsigned long long)blockRuns, (unsigned long long)interpOps, misses.size(), (unsigned long long)hashFails,
++					(unsigned long long)verified, (unsigned long long)mismatches);
++			// the BIOS never has blocks: the program's own fallbacks are the coverage measure
++			fprintf(stderr, "AOT program %08x-%08x: %llu interpreted blocks\n", aot_game_info().progStart, aot_game_info().progEnd,
++					(unsigned long long)programFallbacks);
++		}
++		if (verifyLog)
++			fclose(verifyLog);
++		if (missLog)
++			fclose(missLog);
++		missLog = nullptr;
++		super::Term();
++	}
++
++	void ResetCache() override
++	{
++		// guest code may have been replaced: re-verify every block before running it again
++		for (Slot& slot : slots)
++			slot.cur = nullptr;
++	}
++
++	void Reset() override
++	{
++		super::Reset();
++		resetAotState();
++	}
++
++	// Forget block selections and page tracking (after reset or a machine state change)
++	void resetAotState()
++	{
++		ramMask = RAM_MASK;
++		u32 pages = (RAM_SIZE >> AOT_PAGE_SHIFT);
++		for (u32 i = 0; i < pageLocked.size(); i++)
++			if (pageLocked[i])
++				bm_UnlockPage(i << AOT_PAGE_SHIFT, 1 << AOT_PAGE_SHIFT);
++		pageGen.assign(pages, 1);
++		pageFaults.assign(pages, 0);
++		pageLocked.assign(pages, false);
++		aot_ram_write_hook = trackPages ? aotRamWrite : nullptr;
++		aot_ram = addrspace::virtmemEnabled() ? addrspace::ram_base + 0x0C000000 : &mem_b[0];
++		aot_ram_mask = RAM_MASK;
++		aot_module_sync();	// the game module keeps its own copy of the RAM pointer
++		ResetCache();
++	}
++
++	void Run() override
++	{
++		Instance = this;
++		ctx->restoreHostRoundingMode();
++		try {
++			do
++			{
++				try {
++					do
++					{
++						// do-while, like the dynarec main loop: always run at least one block
++						do
++							step();
++						while (ctx->cycle_counter > 0);
++						ctx->cycle_counter += SH4_TIMESLICE;
++						UpdateSystem_INTC();
++					} while (ctx->CpuRunning);
++				} catch (const SH4ThrownException& ex) {
++					Do_Exception(ex.epc, ex.expEvn);
++					ctx->cycle_counter -= 5;
++				}
++			} while (ctx->CpuRunning);
++		} catch (const debugger::Stop&) {
++		}
++		ctx->CpuRunning = false;
++		Instance = nullptr;
++		if (missLog)
++			fflush(missLog);
++	}
++
++private:
++	inline void runBlock(const AotBlockEntry& e)
++	{
++		blockRuns++;
++		if (AOT_UNLIKELY(verify))
++			verifyBlock(e);
++		else
++			e.fn(ctx);
++	}
++
++	// Page generation for the block at pc (0 = untracked: must hash-check every run)
++	static inline u32 blockGen(u32 pc, u32 size)
++	{
++		if (!trackPages || !IsOnRam(pc) || (pc & 0x1FFF0000) == 0x0C000000)
++			return (pc & 0x1FFFFFFF) < 0x00200000 ? 1 : 0;	// boot ROM never changes
++		u32 p0 = (pc & ramMask) >> AOT_PAGE_SHIFT;
++		u32 p1 = ((pc + size - 1) & ramMask) >> AOT_PAGE_SHIFT;
++		if (pageFaults[p0] >= MAX_PAGE_FAULTS || pageFaults[p1] >= MAX_PAGE_FAULTS)
++			return 0;
++		return pageGen[p0] + (p1 != p0 ? pageGen[p1] << 16 : 0);
++	}
++
++	static inline void lockPages(u32 pc, u32 size)
++	{
++		if (!trackPages || !IsOnRam(pc) || (pc & 0x1FFF0000) == 0x0C000000)
++			return;
++		for (u32 p = (pc & ramMask) >> AOT_PAGE_SHIFT; p <= ((pc + size - 1) & ramMask) >> AOT_PAGE_SHIFT; p++)
++			if (!pageLocked[p] && pageFaults[p] < MAX_PAGE_FAULTS)
++			{
++				pageLocked[p] = true;
++				bm_LockPage(p << AOT_PAGE_SHIFT, 1 << AOT_PAGE_SHIFT);
++			}
++	}
++
++	// Pick the precompiled version that matches the guest code currently in memory
++	const AotBlockEntry *select(Slot& s, u32 pc, u32 fpu)
++	{
++		u32 lastSize = 0, h = 0;
++		for (const AotBlockEntry *e : s.versions)
++		{
++			if (e->fpu != fpu)
++				continue;
++			if (e->size != lastSize)
++			{
++				h = fnv1a(pc, e->size);
++				lastSize = e->size;
++			}
++			if (h == e->hash)
++				return e;
++		}
++		return nullptr;
++	}
++
++	inline void step()
++	{
++		const u32 pc = ctx->pc;
++		const u32 fpu = ctx->fpscr.full & FPU_MASK;
++		Slot *const *page = pageDir[pc >> 12].get();
++		Slot *sp = page != nullptr ? page[(pc & 0xfff) >> 1] : nullptr;
++		if (sp != nullptr)
++		{
++			Slot& s = *sp;
++			const AotBlockEntry *e = s.cur;
++			if (AOT_LIKELY(e != nullptr && e->fpu == fpu))
++			{
++				u32 gen = blockGen(pc, e->size);
++				if (AOT_LIKELY(gen != 0 && gen == s.gen))
++				{
++					runBlock(*e);
++					return;
++				}
++			}
++			e = select(s, pc, fpu);
++			u32 gen = 0;
++			if (e != nullptr)
++			{
++				lockPages(pc, e->size);
++				gen = blockGen(pc, e->size);
++			}
++			else if (s.cur != nullptr)
++				hashFails++;
++			s.cur = e;
++			s.gen = gen;
++			if (e != nullptr)
++			{
++				runBlock(*e);
++				return;
++			}
++		}
++		// no precompiled block for the current guest code
++		misses.insert(key(pc, fpu));
++		runFallback(pc, fpu);
++	}
++
++	// Interpret the guest instructions of one block [vaddr, vaddr + size)
++	void interpretBlock(u32 vaddr, u32 size, bool withTrace)
++	{
++		const u32 end = vaddr + size;
++		if (withTrace)
++			trace.clear();
++		for (int guard = 0; guard < 4096; guard++)
++		{
++			u32 p = ctx->pc;
++			if (withTrace)
++				trace.push_back(p);
++			u16 op = IReadMem16(p);
++			u32 t = OpDesc[op]->type;
++			u32 len = ((t & WritesPC) && (t & Delayslot)) ? 4 : 2;
++			ExecuteOpcode(ReadNexOp());
++			if (ctx->pc < vaddr || ctx->pc >= end)
++				break;
++			// a not-taken delayed conditional branch leaves its delay slot to the next step
++			if (p + len >= end && !(len == 4 && ctx->pc == p + 2))
++				break;
++		}
++	}
++
++	// Cycle-exact fallback for code without a precompiled block: decode the block exactly as the
++	// dynarec would (to get its size, cycle cost and end type), then interpret its instructions.
++	struct Fallback {
++		u32 hash = 0, size = 0, cycles = 0;
++		bool intr = false;
++	};
++	void runFallback(u32 pc, u32 fpu)
++	{
++		programFallbacks += aot_game_in_program(pc);
++		Fallback& fb = fallbacks[key(pc, fpu)];
++		if (fb.size == 0 || fnv1a(pc, fb.size) != fb.hash)
++		{
++			RuntimeBlockInfo rbi;
++			if (!rbi.Setup(pc, ctx->fpscr) || rbi.sh4_code_size == 0)
++			{
++				// exception raised while decoding: let the interpreter handle it
++				interpOps++;
++				ExecuteOpcode(ReadNexOp());
++				return;
++			}
++			aot_dump_block(&rbi);	// emits C++ for the missing block when VNBA_AOT_DUMP is set
++			fb.size = rbi.sh4_code_size;
++			fb.hash = fnv1a(pc, fb.size);
++			fb.cycles = rbi.guest_cycles;
++			fb.intr = rbi.BlockType == BET_StaticIntr || rbi.BlockType == BET_DynamicIntr;
++			if (missLog)
++				fprintf(missLog, "%08x %06x %08x %u frame-run %llu\n", pc, fpu, fb.hash, fb.size, (unsigned long long)blockRuns);
++		}
++		const int cc = ctx->cycle_counter - fb.cycles;	// the dynarec charges the whole block up front
++		ctx->cycle_counter = cc;
++		interpretBlock(pc, fb.size, false);
++		ctx->cycle_counter = cc;
++		interpOps++;
++		if (fb.intr)
++			UpdateINTC();
++	}
++
++	// Run the block on the interpreter (recording memory accesses), then re-run the AOT
++	// version from the same state replaying those accesses, and compare the results.
++	void verifyBlock(const AotBlockEntry& e)
++	{
++		if (realRead8 == nullptr) {
++			realRead8 = ReadMem8; realRead16 = ReadMem16; realRead32 = ReadMem32; realRead64 = ReadMem64;
++			realWrite8 = WriteMem8; realWrite16 = WriteMem16; realWrite32 = WriteMem32; realWrite64 = WriteMem64;
++		}
++		alignas(64) static Sh4Context snap, ref;
++		memcpy(&snap, ctx, sizeof(Sh4Context));
++		realSqWrite = ctx->doSqWrite;
++
++		// 1. reference: interpreter
++		journal.clear();
++		codePageLo = e.vaddr >> 12;
++		codePageHi = (e.vaddr + e.size - 1) >> 12;
++		setMemHandlers(1);
++		ctx->doSqWrite = recSqWrite;
++		try {
++			interpretBlock(e.vaddr, e.size, true);
++		} catch (...) {
++			setMemHandlers(0);
++			ctx->doSqWrite = realSqWrite;
++			throw;
++		}
++		ctx->doSqWrite = realSqWrite;
++		memcpy(&ref, ctx, sizeof(Sh4Context));
++
++		// 2. AOT, replaying the journal
++		memcpy(ctx, &snap, sizeof(Sh4Context));
++		setMemHandlers(2);
++		ctx->doSqWrite = repSqWrite;
++		journalPos = 0;
++		replayError = false;
++		intcPending = false;
++		aot_verify_replay = true;
++		e.fn(ctx);
++		aot_verify_replay = false;
++		setMemHandlers(0);
++		ctx->doSqWrite = realSqWrite;
++		while (journalPos < journal.size() && journal[journalPos].optional)
++			journalPos++;
++		if (!replayError && journalPos != journal.size())
++		{
++			replayError = true;
++			replayErrorMsg = "AOT made " + std::to_string(journalPos) + " accesses, interpreter " + std::to_string(journal.size());
++		}
++
++		// 3. compare
++		std::string diff = compare(ref, *ctx);
++		verified++;
++		if (replayError || !diff.empty())
++		{
++			mismatches++;
++			if (reported.insert(key(e.vaddr, e.fpu)).second && verifyLog)
++			{
++				fprintf(verifyLog, "MISMATCH block %08x fpu %06x size %u: %s %s\n", e.vaddr, e.fpu, e.size,
++						replayError ? replayErrorMsg.c_str() : "", diff.c_str());
++				fprintf(verifyLog, "  code:");
++				for (u32 a = e.vaddr; a < e.vaddr + e.size + 4; a += 2)
++				{
++					u16 op = IReadMem16(a);
++					char dis[64];
++					OpDesc[op]->Disassemble(dis, a, op);
++					fprintf(verifyLog, " [%08x %04x %s]", a, op, dis);
++				}
++				fprintf(verifyLog, "\n  interp pcs:");
++				for (u32 a : trace)
++					fprintf(verifyLog, " %08x", a);
++				fprintf(verifyLog, "\n");
++				fflush(verifyLog);
++			}
++		}
++		// continue from the reference (interpreter) state
++		int cycles = ctx->cycle_counter;
++		memcpy(ctx, &ref, sizeof(Sh4Context));
++		ctx->cycle_counter = cycles;
++		if (intcPending)
++			UpdateINTC();
++	}
++
++	static std::string compare(const Sh4Context& a, const Sh4Context& b)
++	{
++		std::string d;
++		char buf[96];
++		auto cmp = [&](const char *name, u32 x, u32 y) {
++			if (x != y) { snprintf(buf, sizeof(buf), " %s:%08x/%08x", name, x, y); d += buf; }
++		};
++		for (int i = 0; i < 16; i++) { snprintf(buf, sizeof(buf), "r%d", i); std::string n = buf; cmp(n.c_str(), a.r[i], b.r[i]); }
++		for (int i = 0; i < 8; i++) { snprintf(buf, sizeof(buf), "rb%d", i); std::string n = buf; cmp(n.c_str(), a.r_bank[i], b.r_bank[i]); }
++		for (int i = 0; i < 16; i++) {
++			u32 x, y;
++			memcpy(&x, &a.fr[i], 4); memcpy(&y, &b.fr[i], 4);
++			snprintf(buf, sizeof(buf), "fr%d", i); std::string n = buf; cmp(n.c_str(), x, y);
++			memcpy(&x, &a.xf[i], 4); memcpy(&y, &b.xf[i], 4);
++			snprintf(buf, sizeof(buf), "xf%d", i); n = buf; cmp(n.c_str(), x, y);
++		}
++		cmp("macl", a.mac.l, b.mac.l); cmp("mach", a.mac.h, b.mac.h);
++		cmp("gbr", a.gbr, b.gbr); cmp("ssr", a.ssr, b.ssr); cmp("spc", a.spc, b.spc); cmp("sgr", a.sgr, b.sgr);
++		cmp("dbr", a.dbr, b.dbr); cmp("vbr", a.vbr, b.vbr); cmp("pr", a.pr, b.pr); cmp("fpul", a.fpul, b.fpul);
++		cmp("pc", a.pc, b.pc); cmp("sr", a.sr.status, b.sr.status); cmp("T", a.sr.T, b.sr.T);
++		cmp("fpscr", a.fpscr.full, b.fpscr.full);
++		return d;
++	}
++
++	std::vector<std::unique_ptr<Slot *[]>> pageDir;
++	std::deque<Slot> slots;	// stable addresses
++	std::unordered_set<u64> misses;
++	FILE *missLog = nullptr;
++	std::unordered_map<u64, Fallback> fallbacks;
++	bool stats = false;
++	bool verify = false;
++	FILE *verifyLog = nullptr;
++	std::unordered_set<u64> reported;
++	std::vector<u32> trace;
++	u64 verified = 0, mismatches = 0;
++	u64 blockRuns = 0, interpOps = 0, hashFails = 0, programFallbacks = 0;
++};
++
++bool aot_executor_enabled();
++
++// The AOT executor is used whenever precompiled blocks are linked in, unless VNBA_AOT=0.
++// VNBA_AOT=1 forces it (all code then runs through the cycle-exact fallback).
++bool aot_executor_enabled()
++{
++	static const bool enabled = [] {
++		const char *v = getenv("VNBA_AOT");
++		if (v != nullptr)
++			return v[0] != '0';
++		return aot_table_count() > 0;
++	}();
++	return enabled;
++}
++
++Sh4Executor *Get_Sh4AotExecutor()
++{
++	return new Sh4AotExecutor();
++}
+diff --git a/core/hw/sh4/aot/aot_game.cpp b/core/hw/sh4/aot/aot_game.cpp
+new file mode 100644
+index 00000000..03edaab5
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_game.cpp
+@@ -0,0 +1,74 @@
++#include "aot_game.h"
++#include "emulator.h"
++#include "hw/naomi/naomi_cart.h"
++#include <cstring>
++#include <algorithm>
++
++std::string aot_game_id()
++{
++	std::string p = settings.content.path;
++	size_t slash = p.find_last_of("/\\");
++	if (slash != std::string::npos)
++		p = p.substr(slash + 1);
++	size_t dot = p.find_last_of('.');
++	if (dot != std::string::npos)
++		p = p.substr(0, dot);
++	std::transform(p.begin(), p.end(), p.begin(), [](unsigned char c) { return (char)std::tolower(c); });
++	return p.empty() ? std::string("game") : p;
++}
++
++static bool gameInfoStale = true;
++static AotGameInfo overrideInfo;
++
++void aot_game_set_info(u32 entry, u32 progStart, u32 progEnd)
++{
++	overrideInfo = AotGameInfo{};
++	overrideInfo.entry = entry & 0x1FFFFFFF;
++	overrideInfo.progStart = progStart & 0x1FFFFFFF;
++	overrideInfo.progEnd = progEnd & 0x1FFFFFFF;
++	overrideInfo.valid = true;
++}
++void aot_game_invalidate()
++{
++	gameInfoStale = true;
++}
++
++const AotGameInfo& aot_game_info()
++{
++	if (overrideInfo.valid)
++		return overrideInfo;
++	static AotGameInfo info;
++	static Cartridge *cachedCart;
++	if (info.valid && cachedCart == CurrentCartridge && !gameInfoStale)
++		return info;
++	info = AotGameInfo{};
++	cachedCart = CurrentCartridge;
++	gameInfoStale = false;
++	RomBootID id;
++	if (CurrentCartridge == nullptr || !CurrentCartridge->GetBootId(&id))
++		return info;
++	info.entry = id.gamePC & 0x1FFFFFFF;
++	u32 lo = 0xFFFFFFFF, hi = 0;
++	for (int i = 0; i < 8; i++)
++	{
++		if (id.gameLoad[i][0] == 0xFFFFFFFF)
++			break;
++		u32 start = id.gameLoad[i][1] & 0x1FFFFFFF;
++		lo = std::min(lo, start);
++		hi = std::max(hi, start + id.gameLoad[i][2]);
++	}
++	if (lo >= hi)
++	{
++		// Not described by the header: assume the usual NAOMI program area
++		lo = 0x0C020000;
++		hi = 0x0C420000;
++	}
++	info.progStart = lo;
++	info.progEnd = hi;
++	memcpy(info.title, id.gameTitle[0], 32);
++	for (int i = 31; i >= 0 && (info.title[i] == ' ' || info.title[i] == '-' || info.title[i] == 0); i--)
++		info.title[i] = 0;
++	info.valid = info.entry != 0;
++	INFO_LOG(BOOT, "AOT game '%s': entry %08x, program %08x-%08x", info.title, info.entry, info.progStart, info.progEnd);
++	return info;
++}
+diff --git a/core/hw/sh4/aot/aot_game.h b/core/hw/sh4/aot/aot_game.h
+new file mode 100644
+index 00000000..ed6c60dc
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_game.h
+@@ -0,0 +1,30 @@
++#pragma once
++#include "types.h"
++#include <string>
++
++// Per-game parameters for the AOT recompilation runtime. Several NAOMI games can share one
++// executable (their blocks coexist in the AOT table, told apart by the hash of their code);
++// everything that depends on the running game is read from the cartridge header.
++struct AotGameInfo
++{
++	bool valid = false;
++	u32 entry = 0;			// gamePC from the ROM header (physical)
++	u32 progStart = 0;		// lowest RAM address loaded from the ROM (physical)
++	u32 progEnd = 0;		// end of the loaded program (physical, exclusive)
++	char title[33] {};
++};
++
++// Romset name of the loaded content ("vtennis", "vtenis2c")
++std::string aot_game_id();
++// Header information of the running game (valid once the cartridge is loaded)
++const AotGameInfo& aot_game_info();
++// forget the cached header (new game loaded / reset)
++void aot_game_invalidate();
++// Offline generation (no cartridge loaded): use this program range instead of the header
++void aot_game_set_info(u32 entry, u32 progStart, u32 progEnd);
++static inline bool aot_game_in_program(u32 a)
++{
++	const AotGameInfo& g = aot_game_info();
++	u32 p = a & 0x1FFFFFFF;
++	return p >= g.progStart && p < g.progEnd && (a & 1) == 0;
++}
+diff --git a/core/hw/sh4/aot/aot_module.cpp b/core/hw/sh4/aot/aot_module.cpp
+new file mode 100644
+index 00000000..c1aba05b
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_module.cpp
+@@ -0,0 +1,152 @@
++// Engine side of the game module: finds the recompiled blocks either linked into the
++// executable (developer builds) or in wccf_game.dll next to it (or VNBA_GAME_MODULE_PATH) (distributable builds).
++#include "aot_dll_api.h"
++#include "hw/sh4/sh4_core.h"
++#include "hw/sh4/sh4_mem.h"
++#include "log/Log.h"
++#include <string>
++#ifdef _WIN32
++#include <windows.h>
++#else
++#include <dlfcn.h>
++#include <unistd.h>
++#include <climits>
++#endif
++
++static const AotBlockEntry *tableBlocks;
++static size_t tableCount;
++static VnbaGameInitFn moduleInit;
++static std::string modulePath;
++static bool loaded;
++
++static std::string exeDir()
++{
++#ifdef _WIN32
++	wchar_t buf[MAX_PATH];
++	DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
++	std::wstring w(buf, n);
++	size_t p = w.find_last_of(L"\\/");
++	w = p == std::wstring::npos ? L"." : w.substr(0, p);
++	int len = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
++	std::string s(len > 0 ? len - 1 : 0, '\0');
++	WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), len, nullptr, nullptr);
++	return s;
++#else
++	char buf[PATH_MAX];
++	ssize_t n = readlink("/proc/self/exe", buf, sizeof(buf) - 1);
++	if (n <= 0)
++		return ".";
++	std::string s(buf, n);
++	size_t p = s.find_last_of('/');
++	return p == std::string::npos ? "." : s.substr(0, p);
++#endif
++}
++
++static bool updateSRHost() { return UpdateSR(); }
++static void doExceptionHost(u32 epc, Sh4ExceptionCode code) { Do_Exception(epc, code); }
++
++static void fillApi(AotHostApi& api)
++{
++	api.version = VNBA_GAME_API_VERSION;
++	api.contextSize = sizeof(Sh4Context);
++	api.ram = aot_ram;
++	api.ramMask = aot_ram_mask;
++	api.opPtr = OpPtr;
++	api.sinTable = sin_table;
++	api.read8 = &addrspace::readt<u8>;
++	api.read16 = &addrspace::readt<u16>;
++	api.read32 = &addrspace::read32;
++	api.read64 = &addrspace::read64;
++	api.write8 = &addrspace::write8;
++	api.write16 = &addrspace::write16;
++	api.write32 = &addrspace::write32;
++	api.write64 = &addrspace::write64;
++	api.doException = doExceptionHost;
++	api.updateSR = updateSRHost;
++	api.updateFPSCR = &Sh4Context::UpdateFPSCR;
++	api.updateIntc = aot_update_intc;
++	api.biosRead = aot_bios_read;
++	api.replayRead = aot_replay_read;
++	api.replayWrite = aot_replay_write;
++}
++
++static void load()
++{
++	if (loaded)
++		return;
++	loaded = true;
++	tableBlocks = aot_blocks;
++	tableCount = aot_block_count;
++	if (tableCount > 0)
++		return;	// blocks linked into the executable
++	if (const char *p = getenv("VNBA_GAME_MODULE_PATH"))
++		modulePath = p;
++	else
++		modulePath = exeDir() + "/" VNBA_GAME_MODULE;
++#ifdef _WIN32
++	int len = MultiByteToWideChar(CP_UTF8, 0, modulePath.c_str(), -1, nullptr, 0);
++	std::wstring w(len, L'\0');
++	MultiByteToWideChar(CP_UTF8, 0, modulePath.c_str(), -1, w.data(), len);
++	HMODULE h = LoadLibraryW(w.c_str());
++	if (h == nullptr)
++	{
++		INFO_LOG(DYNAREC, "Game module %s not found", modulePath.c_str());
++		return;
++	}
++	moduleInit = (VnbaGameInitFn)(void *)GetProcAddress(h, VNBA_GAME_INIT_SYMBOL);
++#else
++	void *h = dlopen(modulePath.c_str(), RTLD_NOW | RTLD_LOCAL);
++	if (h == nullptr)
++	{
++		INFO_LOG(DYNAREC, "Game module %s not found", modulePath.c_str());
++		return;
++	}
++	moduleInit = (VnbaGameInitFn)dlsym(h, VNBA_GAME_INIT_SYMBOL);
++#endif
++	if (moduleInit == nullptr)
++	{
++		ERROR_LOG(DYNAREC, "Game module %s: missing %s", modulePath.c_str(), VNBA_GAME_INIT_SYMBOL);
++		return;
++	}
++	// first call only to learn the table (RAM pointers are passed again once the executor starts)
++	aot_module_sync();
++	if (tableBlocks == nullptr)
++	{
++		ERROR_LOG(DYNAREC, "Game module %s is incompatible with this executable: rebuild it", modulePath.c_str());
++		moduleInit = nullptr;
++		tableBlocks = aot_blocks;
++		tableCount = 0;
++	}
++	else
++		NOTICE_LOG(DYNAREC, "Game module %s: %zu recompiled blocks", modulePath.c_str(), tableCount);
++}
++
++void aot_module_sync()
++{
++	if (moduleInit == nullptr)
++		return;
++	AotHostApi api{};
++	fillApi(api);
++	size_t count = 0;
++	tableBlocks = moduleInit(&api, &count);
++	tableCount = tableBlocks != nullptr ? count : 0;
++}
++
++const AotBlockEntry *aot_table(size_t& count)
++{
++	load();
++	count = tableCount;
++	return tableBlocks;
++}
++
++size_t aot_table_count()
++{
++	load();
++	return tableCount;
++}
++
++bool aot_module_loaded()
++{
++	load();
++	return moduleInit != nullptr && tableCount > 0;
++}
+diff --git a/core/hw/sh4/aot/aot_prelude.h b/core/hw/sh4/aot/aot_prelude.h
+new file mode 100644
+index 00000000..65d3fd77
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_prelude.h
+@@ -0,0 +1,27 @@
++// Prelude included by every generated AOT translation unit.
++#pragma once
++#include "types.h"
++#include "hw/sh4/sh4_if.h"
++#include "hw/sh4/sh4_mem.h"
++#include "hw/sh4/sh4_mmr.h"
++#include "hw/sh4/sh4_core.h"
++#include "hw/sh4/sh4_interrupts.h"
++#include "hw/sh4/sh4_opcode_list.h"
++#include "hw/sh4/dyna/ngen.h"
++#include "hw/sh4/dyna/ssa.h"
++#include <cstring>
++#define AOT_NO_CANON_REG
++#define SHIL_MODE 1
++#include "hw/sh4/dyna/shil_canonical.h"
++#include "aot_runtime.h"
++
++// Register views by byte offset inside Sh4Context (generated code is built with -fno-strict-aliasing)
++#define R32(o) (*(u32 *)((u8 *)ctx + (o)))
++#define F32(o) (*(f32 *)((u8 *)ctx + (o)))
++#define R64(o) (*(u64 *)((u8 *)ctx + (o)))
++
++struct AnyPtr {
++	void *p;
++	template<typename T> operator T *() const { return (T *)p; }
++};
++static inline f32 as_f32(u32 v) { f32 f; memcpy(&f, &v, 4); return f; }
+diff --git a/core/hw/sh4/aot/aot_runtime.h b/core/hw/sh4/aot/aot_runtime.h
+new file mode 100644
+index 00000000..33068790
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_runtime.h
+@@ -0,0 +1,92 @@
++#pragma once
++#include "types.h"
++#include "hw/sh4/sh4_if.h"
++#include "hw/mem/addrspace.h"
++#include <cstring>
++
++typedef void (*AotBlockFn)(Sh4Context *ctx);
++struct AotBlockEntry {
++	u32 vaddr;
++	u32 fpu;	// fpscr & 0x00180003 (PR, SZ, RM)
++	u32 hash;	// FNV-1a of the guest code bytes
++	u32 size;	// guest code size in bytes
++	AotBlockFn fn;
++};
++extern const AotBlockEntry aot_blocks[];
++extern const size_t aot_block_count;
++// Blocks in use: linked in, or from the game module (see aot_module.cpp)
++const AotBlockEntry *aot_table(size_t& count);
++size_t aot_table_count();
++bool aot_module_loaded();
++void aot_module_sync();
++
++// Lockstep verification support: when aot_verify_replay is set, memory accesses made by
++// generated code are served from / checked against the interpreter's access journal.
++extern bool aot_verify_replay;
++u64 aot_replay_read(u32 addr, u32 size);
++void aot_replay_write(u32 addr, u32 size, u64 value);
++void aot_update_intc();
++
++#if defined(_MSC_VER) && !defined(__clang__)
++#define AOT_UNLIKELY(x) (!!(x))
++#define AOT_LIKELY(x) (!!(x))
++#else
++#define AOT_UNLIKELY(x) __builtin_expect(!!(x), 0)
++#define AOT_LIKELY(x) __builtin_expect(!!(x), 1)
++#endif
++
++// Direct RAM access. aot_ram points to the view of system RAM that code-page write
++// protection applies to (the virtual address space view when virtmem is enabled).
++extern bool aot_bios_read_watch;
++void aot_bios_read(u32 a);
++#define AOT_SLOW_READ_HOOK(a) do { if (AOT_UNLIKELY(aot_bios_read_watch)) aot_bios_read(a); } while (0)
++extern u8 *aot_ram;
++extern u32 aot_ram_mask;
++static inline bool aot_is_ram(u32 a) { return ((a >> 26) & 7) == 3 && (a >> 29) != 7; }
++template<typename T> static inline T aot_ram_ld(u32 a) { T v; memcpy(&v, aot_ram + (a & aot_ram_mask), sizeof(T)); return v; }
++template<typename T> static inline void aot_ram_st(u32 a, T v) { memcpy(aot_ram + (a & aot_ram_mask), &v, sizeof(T)); }
++
++static inline s32 aot_read8sx(u32 a) {
++	if (AOT_UNLIKELY(aot_verify_replay)) return (s8)aot_replay_read(a, 1);
++	if (AOT_LIKELY(aot_is_ram(a))) return aot_ram_ld<s8>(a);
++	AOT_SLOW_READ_HOOK(a);
++	return addrspace::read8SX32(a);
++}
++static inline s32 aot_read16sx(u32 a) {
++	if (AOT_UNLIKELY(aot_verify_replay)) return (s16)aot_replay_read(a, 2);
++	if (AOT_LIKELY(aot_is_ram(a))) return aot_ram_ld<s16>(a);
++	AOT_SLOW_READ_HOOK(a);
++	return addrspace::read16SX32(a);
++}
++static inline u32 aot_read32(u32 a) {
++	if (AOT_UNLIKELY(aot_verify_replay)) return (u32)aot_replay_read(a, 4);
++	if (AOT_LIKELY(aot_is_ram(a))) return aot_ram_ld<u32>(a);
++	AOT_SLOW_READ_HOOK(a);
++	return addrspace::read32(a);
++}
++static inline u64 aot_read64(u32 a) {
++	if (AOT_UNLIKELY(aot_verify_replay)) return aot_replay_read(a, 8);
++	if (AOT_LIKELY(aot_is_ram(a))) return aot_ram_ld<u64>(a);
++	AOT_SLOW_READ_HOOK(a);
++	return addrspace::read64(a);
++}
++static inline void aot_write8(u32 a, u8 v) {
++	if (AOT_UNLIKELY(aot_verify_replay)) aot_replay_write(a, 1, v);
++	else if (AOT_LIKELY(aot_is_ram(a))) aot_ram_st<u8>(a, v);
++	else addrspace::write8(a, v);
++}
++static inline void aot_write16(u32 a, u16 v) {
++	if (AOT_UNLIKELY(aot_verify_replay)) aot_replay_write(a, 2, v);
++	else if (AOT_LIKELY(aot_is_ram(a))) aot_ram_st<u16>(a, v);
++	else addrspace::write16(a, v);
++}
++static inline void aot_write32(u32 a, u32 v) {
++	if (AOT_UNLIKELY(aot_verify_replay)) aot_replay_write(a, 4, v);
++	else if (AOT_LIKELY(aot_is_ram(a))) aot_ram_st<u32>(a, v);
++	else addrspace::write32(a, v);
++}
++static inline void aot_write64(u32 a, u64 v) {
++	if (AOT_UNLIKELY(aot_verify_replay)) aot_replay_write(a, 8, v);
++	else if (AOT_LIKELY(aot_is_ram(a))) aot_ram_st<u64>(a, v);
++	else addrspace::write64(a, v);
++}
+diff --git a/core/hw/sh4/aot/aot_static.cpp b/core/hw/sh4/aot/aot_static.cpp
+new file mode 100644
+index 00000000..f313b118
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_static.cpp
+@@ -0,0 +1,311 @@
++// Static AOT coverage: decode every block reachable from a set of seed addresses in the
++// game program (0x0C020000-0x0C21FFFF, loaded verbatim from the cartridge by the BIOS)
++// and emit C++ for all of them through the regular AOT dump.
++//
++// Seeds: a text file (VNBA_AOT_STATIC=path) with one hex address per line, plus every
++// 32-bit word in the program that points into the program (code pointers in literal pools
++// and jump tables). Block successors (branch targets, fall-through, return addresses after
++// calls) are followed recursively. Each block is generated for the FPU configurations seen
++// at runtime (SZ=0 and SZ=1 with round-to-zero) when it contains FPU instructions.
++#include "types.h"
++#include "hw/sh4/sh4_if.h"
++#include "hw/sh4/sh4_mem.h"
++#include "hw/sh4/dyna/blockmanager.h"
++#include "hw/sh4/sh4_opcode_list.h"
++#include "aot_game.h"
++#include "aot_static.h"
++#include <cstring>
++#include <cstdio>
++#include <cstdlib>
++#include <set>
++#include <deque>
++#include <vector>
++
++void aot_dump_block(RuntimeBlockInfo *block);
++
++namespace {
++
++
++inline bool inProgram(u32 a) { return aot_game_in_program(a); }
++}
++
++// Trial-decode everything reachable from a pointer target; accept it only if no block contains
++// an undefined opcode (data decoded as code almost always does).
++static bool plausibleCode(u32 start, std::set<u32>& known)
++{
++	fpscr_t cfg;
++	cfg.full = 0x00040001;
++	std::deque<u32> work{ start };
++	std::set<u32> local{ start };
++	int budget = 400;
++	while (!work.empty())
++	{
++		u32 pc = work.front();
++		work.pop_front();
++		if (known.count(pc) != 0)
++			continue;	// joins already accepted code
++		if (--budget < 0)
++			return true;	// large valid-looking region
++		RuntimeBlockInfo rbi;
++		try {
++			if (!rbi.Setup(pc, cfg) || rbi.sh4_code_size == 0)
++				return false;
++		} catch (...) {
++			return false;
++		}
++		for (u32 a = pc; a < pc + rbi.sh4_code_size; a += 2)
++			if (strcmp(OpDesc[IReadMem16(a)]->diss, "missing") == 0)
++				return false;
++		for (u32 n : { rbi.BranchBlock, rbi.NextBlock,
++				(rbi.BlockType == BET_StaticCall || rbi.BlockType == BET_DynamicCall) ? rbi.vaddr + rbi.sh4_code_size : 0xFFFFFFFFu })
++			if (inProgram(n) && local.insert(n & 0x1FFFFFFF).second)
++				work.push_back(n & 0x1FFFFFFF);
++	}
++	return true;
++}
++
++extern bool aot_static_generating;
++
++AotStaticStats aot_static_generate(const char *seedFile)
++{
++	aot_static_generating = true;
++	std::deque<u32> work;
++	std::set<u32> seen;
++	auto push = [&](u32 a) {
++		if (a == 0xFFFFFFFF || !inProgram(a))
++			return;
++		a = (a & 0x1FFFFFFF);	// game code runs from the P0 addresses
++		if (seen.insert(a).second)
++			work.push_back(a);
++	};
++	size_t fileSeeds = 0, ptrSeeds = 0;
++	// code outside the program image (copied to low RAM at boot, run from P0/P1/P2):
++	// only the listed entry points, generated at the exact address they run from
++	std::vector<u32> rawSeeds;
++	if (FILE *f = fopen(seedFile, "r"))
++	{
++		unsigned a;
++		while (fscanf(f, "%x%*[^\n]", &a) == 1)
++		{
++			if (inProgram(a))
++				push(a);
++			else if (((a >> 26) & 7) == 3 && (a >> 29) != 7 && (a & 0x01FFFFFF) < (aot_game_info().progStart & 0x01FFFFFF))
++				rawSeeds.push_back(a);
++			fileSeeds++;
++		}
++		fclose(f);
++	}
++	push(aot_game_info().entry);
++	fpscr_t cfg[2];
++	cfg[0].full = 0x00040001;	// PR=0 SZ=0 RM=1 (game default)
++	cfg[1].full = 0x00140001;	// SZ=1 (64-bit fmov) also used by the game
++	size_t blocks = 0, fpuBlocks = 0, failed = 0;
++	auto drain = [&]() {
++	while (!work.empty())
++		{
++			u32 pc = work.front();
++			work.pop_front();
++			for (int c = 0; c < 2; c++)
++			{
++				RuntimeBlockInfo rbi;
++				bool ok = false;
++				try {
++					ok = rbi.Setup(pc, cfg[c]);
++				} catch (...) {
++					ok = false;
++				}
++				if (!ok || rbi.sh4_code_size == 0)
++				{
++					failed++;
++					break;
++				}
++				if (c == 1 && (!rbi.has_fpu_op || getenv("VNBA_AOT_STATIC_SZ1") == nullptr))
++					break;
++				aot_dump_block(&rbi);
++				blocks++;
++				if (c == 1)
++					fpuBlocks++;
++				if (c == 0)
++				{
++					push(rbi.BranchBlock);
++					push(rbi.NextBlock);
++					if (rbi.BlockType == BET_StaticCall || rbi.BlockType == BET_DynamicCall)
++						push(rbi.vaddr + rbi.sh4_code_size);	// return address
++				}
++				if (!rbi.has_fpu_op)
++					break;
++			}
++		}
++	};
++	drain();
++	if (getenv("VNBA_AOT_STATIC_PTR") != nullptr)
++		for (u32 a = aot_game_info().progStart; a < aot_game_info().progEnd; a += 4)
++		{
++			u32 v = ReadMem32_nommu(a);
++			if (inProgram(v) && seen.count(v & 0x1FFFFFFF) == 0 && plausibleCode(v & 0x1FFFFFFF, seen))
++			{
++				size_t before = seen.size();
++				push(v);
++				ptrSeeds += seen.size() - before;
++			}
++		}
++	drain();
++	// Function starts: code right after "rts; <delay slot>" (skipping nop padding) that decodes
++	// cleanly is very likely the next function. Catches functions only reached through
++	// computed addresses that are not stored as plain pointers.
++	size_t funcSeeds = 0;
++	if (getenv("VNBA_AOT_STATIC_FUNCS") != nullptr)
++	{
++		for (int pass = 0; pass < 4; pass++)
++		{
++			size_t before = funcSeeds;
++			for (u32 a = aot_game_info().progStart; a + 4 < aot_game_info().progEnd; a += 2)
++			{
++				if (IReadMem16(a) != 0x000B)	// rts
++					continue;
++				u32 f = a + 4;
++				while (f < aot_game_info().progEnd && IReadMem16(f) == 0x0009)	// nop padding
++					f += 2;
++				if (f >= aot_game_info().progEnd || seen.count(f) != 0 || !plausibleCode(f, seen))
++					continue;
++				push(f);
++				funcSeeds++;
++			}
++			drain();
++			if (funcSeeds == before)
++				break;
++		}
++	}
++	fprintf(stderr, "AOT static: %zu function starts, ", funcSeeds);
++	for (u32 pc : rawSeeds)
++		for (int c = 0; c < 2; c++)
++		{
++			RuntimeBlockInfo rbi;
++			bool ok = false;
++			try {
++				ok = rbi.Setup(pc, cfg[c]);
++			} catch (...) {
++				ok = false;
++			}
++			if (!ok || rbi.sh4_code_size == 0)
++			{
++				failed++;
++				break;
++			}
++			aot_dump_block(&rbi);
++			blocks++;
++			if (!rbi.has_fpu_op)
++				break;
++		}
++	aot_static_generating = false;
++	fprintf(stderr, "AOT static: %zu seeds from file, %zu code pointers, %zu addresses, %zu blocks (%zu SZ=1 variants), %zu undecodable\n",
++			fileSeeds, ptrSeeds, seen.size(), blocks, fpuBlocks, failed);
++	return { fileSeeds, ptrSeeds, funcSeeds, seen.size(), blocks, fpuBlocks, failed };
++}
++
++
++// Split an AOT dump into compilable translation units plus the block table
++// (same output as tools/aot_split.py --exclude-bios).
++#include <map>
++#include <string>
++#include <tuple>
++bool aot_split_dump(const char *dumpPaths, const char *outDir, int units)
++{
++	// dumpPaths: one dump, or several separated by ';' (one per game) merged into one module
++	struct Block { u32 vaddr, fpu, hash, size; std::string name, orig, code; };
++	std::map<std::tuple<u32, u32, u32>, Block> blocks;
++	std::string pathList = dumpPaths;
++	size_t pos = 0;
++	while (pos <= pathList.size())
++	{
++	size_t sep = pathList.find(';', pos);
++	if (sep == std::string::npos)
++		sep = pathList.size();
++	const std::string dumpPath = pathList.substr(pos, sep - pos);
++	pos = sep + 1;
++	if (dumpPath.empty())
++		continue;
++	FILE *in = fopen(dumpPath.c_str(), "r");
++	if (in == nullptr)
++		return false;
++	Block *cur = nullptr;
++	char *line = nullptr;
++	std::vector<char> buf(1 << 16);
++	std::string l;
++	auto replaceFirst = [](std::string& s, const std::string& from, const std::string& to) {
++		size_t p = s.find(from);
++		if (p != std::string::npos)
++			s.replace(p, from.size(), to);
++	};
++	while (fgets(buf.data(), (int)buf.size(), in) != nullptr)
++	{
++		l = buf.data();
++		while (!l.empty() && l.back() != '\n' && fgets(buf.data(), (int)buf.size(), in) != nullptr)
++			l += buf.data();
++		if (l.compare(0, 9, "//@BLOCK ") == 0)
++		{
++			unsigned va, fpu, h, size;
++			char name[128];
++			cur = nullptr;
++			if (sscanf(l.c_str(), "//@BLOCK %8x %6x %8x %u %127s", &va, &fpu, &h, &size, name) != 5)
++				continue;
++			if ((va & 0x1FFFFFFF) < 0x00200000)
++				continue;	// BIOS code: never generated
++			auto key = std::make_tuple((u32)va, (u32)fpu, (u32)h);
++			if (blocks.count(key) != 0)
++				continue;
++			Block b{ va, fpu, h, size, name, name, "" };
++			char suffix[16];
++			snprintf(suffix, sizeof(suffix), "_%08X", h);
++			if (b.name.size() < 9 || b.name.compare(b.name.size() - 9, 9, suffix) != 0)
++				b.name += suffix;
++			cur = &(blocks[key] = b);
++			continue;
++		}
++		if (l.compare(0, 3, "//!") == 0)
++		{
++			cur = nullptr;
++			continue;
++		}
++		if (cur != nullptr)
++		{
++			replaceFirst(l, "static void " + cur->orig, "void " + cur->name);
++			replaceFirst(l, "\tUpdateINTC();", "\taot_update_intc();");
++			cur->code += l;
++		}
++	}
++	(void)line;
++	fclose(in);
++	}
++	std::vector<const Block *> items;
++	for (auto& kv : blocks)
++		items.push_back(&kv.second);	// map order = (vaddr, fpu, hash)
++	size_t per = (items.size() + units - 1) / units;
++	for (int u = 0; u < units; u++)
++	{
++		char path[1024];
++		snprintf(path, sizeof(path), "%s/aot_gen_%02d.cpp", outDir, u);
++		FILE *f = fopen(path, "w");
++		if (f == nullptr)
++			return false;
++		fputs("// Generated from your own game image: never commit or distribute\n#include \"hw/sh4/aot/aot_prelude.h\"\n\n", f);
++		for (size_t i = u * per; i < std::min(items.size(), (u + 1) * per); i++)
++			fputs(items[i]->code.c_str(), f);
++		fclose(f);
++	}
++	char path[1024];
++	snprintf(path, sizeof(path), "%s/aot_gen_table.cpp", outDir);
++	FILE *f = fopen(path, "w");
++	if (f == nullptr)
++		return false;
++	fputs("// Generated from your own game image: never commit or distribute\n#include \"hw/sh4/aot/aot_runtime.h\"\n\n", f);
++	for (const Block *b : items)
++		fprintf(f, "void %s(Sh4Context *);\n", b->name.c_str());
++	fputs("\nconst AotBlockEntry aot_blocks[] = {\n", f);
++	for (const Block *b : items)
++		fprintf(f, "\t{ 0x%08Xu, 0x%06Xu, 0x%08Xu, %uu, %s },\n", b->vaddr, b->fpu, b->hash, b->size, b->name.c_str());
++	fputs("};\nconst size_t aot_block_count = sizeof(aot_blocks) / sizeof(aot_blocks[0]);\n", f);
++	fclose(f);
++	fprintf(stderr, "AOT split: %zu blocks in %d units -> %s\n", items.size(), units, outDir);
++	return true;
++}
+diff --git a/core/hw/sh4/aot/aot_static.h b/core/hw/sh4/aot/aot_static.h
+new file mode 100644
+index 00000000..bba6e5ab
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_static.h
+@@ -0,0 +1,14 @@
++// Offline AOT generation (aot_static.cpp)
++#pragma once
++#include <cstddef>
++
++struct AotStaticStats
++{
++	size_t fileSeeds, ptrSeeds, funcSeeds, addresses, blocks, fpuBlocks, undecodable;
++};
++// Decodes every block reachable from the seed file, the program's code pointers (VNBA_AOT_STATIC_PTR)
++// and the code after rts (VNBA_AOT_STATIC_FUNCS) and writes them to the dump (VNBA_AOT_DUMP).
++AotStaticStats aot_static_generate(const char *seedFile);
++// Splits dumps (';'-separated) into <units> translation units plus aot_gen_table.cpp
++bool aot_split_dump(const char *dumpPaths, const char *outDir, int units);
++void aot_dump_close();
+diff --git a/core/hw/sh4/aot/aot_table_stub.cpp b/core/hw/sh4/aot/aot_table_stub.cpp
+new file mode 100644
+index 00000000..9d9acd87
+--- /dev/null
++++ b/core/hw/sh4/aot/aot_table_stub.cpp
+@@ -0,0 +1,3 @@
++#include "aot_runtime.h"
++const AotBlockEntry aot_blocks[] = { { 0, 0, 0, 0, nullptr } };
++const size_t aot_block_count = 0;
+diff --git a/core/hw/sh4/dyna/aot_canon_reg.h b/core/hw/sh4/dyna/aot_canon_reg.h
+new file mode 100644
+index 00000000..0643ff04
+--- /dev/null
++++ b/core/hw/sh4/dyna/aot_canon_reg.h
+@@ -0,0 +1,11 @@
++#pragma once
++// Maps canonical SHIL implementation function pointers to their C++ names so the
++// AOT C++ emitter can call them by name from generated translation units.
++#include <map>
++#include <string>
++std::map<const void *, std::string> &aotCanonNames();
++struct AotCanonReg {
++	AotCanonReg(const void *fn, const char *op, const char *sub) {
++		aotCanonNames()[fn] = std::string(op) + "::" + sub + "::impl";
++	}
++};
+diff --git a/core/hw/sh4/dyna/aot_emit.cpp b/core/hw/sh4/dyna/aot_emit.cpp
+new file mode 100644
+index 00000000..08bd0ac3
+--- /dev/null
++++ b/core/hw/sh4/dyna/aot_emit.cpp
+@@ -0,0 +1,338 @@
++// AOT C++ emitter: converts decoded+optimized SHIL blocks into C++ source.
++// Enabled by setting the environment variable VNBA_AOT_DUMP=<output file>.
++// Every block compiled by the dynarec is also written as a C++ function.
++#include "types.h"
++#include "ngen.h"
++#include "blockmanager.h"
++#include "shil.h"
++#include "aot_canon_reg.h"
++#include "hw/sh4/sh4_opcode_list.h"
++#include "hw/sh4/sh4_mem.h"
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++#include <set>
++#include <sstream>
++#include <mutex>
++#include <tuple>
++
++std::map<const void *, std::string> &aotCanonNames()
++{
++	static std::map<const void *, std::string> names;
++	return names;
++}
++
++namespace {
++
++std::string hex(u32 v)
++{
++	char b[16];
++	snprintf(b, sizeof(b), "0x%08Xu", v);
++	return b;
++}
++
++// Expression for a register viewed as u32 / f32 / u64, using its byte offset in Sh4Context.
++std::string R32(const shil_param &p) { return "R32(" + std::to_string(p.reg_offset()) + ")"; }
++std::string F32(const shil_param &p) { return "F32(" + std::to_string(p.reg_offset()) + ")"; }
++std::string R64(const shil_param &p) { return "R64(" + std::to_string(p.reg_offset()) + ")"; }
++
++std::string u32Expr(const shil_param &p)
++{
++	if (p.is_imm())
++		return hex(p._imm);
++	return R32(p);
++}
++
++class AotEmitter : public Sh4Dynarec
++{
++public:
++	std::ostringstream out;
++	bool failed = false;
++	std::string failReason;
++
++	void init(Sh4Context&, Sh4CodeBuffer&) override {}
++	void compile(RuntimeBlockInfo*, bool, bool) override {}
++	void mainloop(void*) override {}
++	void handleException(host_context_t&) override {}
++	bool rewrite(host_context_t&, void*) override { return false; }
++
++	void canonStart(const shil_opcode *op) override {
++		args.clear();
++		rets.clear();
++		callee.clear();
++	}
++	void canonParam(const shil_opcode *op, const shil_param *prm, CanonicalParamType tp) override
++	{
++		switch (tp)
++		{
++		case CPT_u32:
++			args.push_back(u32Expr(*prm));
++			break;
++		case CPT_f32:
++			if (prm->is_imm())
++				args.push_back("as_f32(" + hex(prm->_imm) + ")");
++			else
++				args.push_back(F32(*prm));
++			break;
++		case CPT_ptr:
++			if (!prm->is_reg()) { fail("ptr param is not a register"); return; }
++			args.push_back("AnyPtr{(u8 *)ctx + " + std::to_string(prm->reg_offset()) + "}");
++			break;
++		case CPT_sh4ctx:
++			args.push_back("ctx");
++			break;
++		case CPT_u32rv:
++		case CPT_f32rv:
++		case CPT_u64rvL:
++		case CPT_u64rvH:
++			rets.push_back({tp, prm});
++			break;
++		}
++	}
++	void canonCall(const shil_opcode *op, void *function) override
++	{
++		auto it = aotCanonNames().find(function);
++		if (it == aotCanonNames().end()) { fail("unknown canonical function"); return; }
++		callee = it->second;
++	}
++	void canonFinish(const shil_opcode *op) override
++	{
++		if (failed)
++			return;
++		// arguments were pushed in reverse order
++		std::string call = callee + "(";
++		for (size_t i = args.size(); i-- > 0;)
++		{
++			call += args[i];
++			if (i != 0)
++				call += ", ";
++		}
++		call += ")";
++		if (rets.empty())
++			out << "\t" << call << ";\n";
++		else if (rets.size() == 1 && rets[0].first == CPT_u32rv)
++			out << "\t" << u32Lvalue(*rets[0].second) << " = " << call << ";\n";
++		else if (rets.size() == 1 && rets[0].first == CPT_f32rv)
++			out << "\t" << F32(*rets[0].second) << " = " << call << ";\n";
++		else if (rets.size() == 2 && rets[0].first == CPT_u64rvL && rets[1].first == CPT_u64rvH)
++			out << "\t{ u64 t_ = " << call << "; " << R32(*rets[0].second) << " = (u32)t_; "
++				<< R32(*rets[1].second) << " = (u32)(t_ >> 32); }\n";
++		else
++			fail("unsupported return combination");
++	}
++
++	void fail(const std::string& why)
++	{
++		if (!failed)
++			failReason = why;
++		failed = true;
++	}
++
++	std::string u32Lvalue(const shil_param &p)
++	{
++		if (!p.is_reg()) { fail("lvalue not a register"); return "DUMMY"; }
++		return R32(p);
++	}
++
++	void emitOp(RuntimeBlockInfo *block, shil_opcode &op)
++	{
++		switch (op.op)
++		{
++		case shop_mov32:
++			out << "\t" << u32Lvalue(op.rd) << " = " << u32Expr(op.rs1) << ";\n";
++			break;
++		case shop_mov64:
++			if (!op.rd.is_reg() || !op.rs1.is_reg()) { fail("mov64 operands"); return; }
++			out << "\t" << R64(op.rd) << " = " << R64(op.rs1) << ";\n";
++			break;
++		case shop_jdyn:
++		case shop_jcond:
++			out << "\t" << u32Lvalue(op.rd) << " = " << u32Expr(op.rs1);
++			if (op.rs2.is_imm())
++				out << " + " << hex(op.rs2._imm);
++			else if (!op.rs2.is_null())
++				out << " + " << u32Expr(op.rs2);
++			out << ";\n";
++			break;
++		case shop_ifb:
++			if (op.rs1._imm)
++				out << "\tctx->pc = " << hex(op.rs2._imm) << ";\n";
++			out << "\tOpPtr[" << hex(op.rs3._imm) << "](ctx, " << hex(op.rs3._imm) << ");\n";
++			break;
++		case shop_readm:
++		{
++			std::string addr = u32Expr(op.rs1);
++			if (op.rs3.is_imm())
++				addr += " + " + hex(op.rs3._imm);
++			else if (op.rs3.is_reg())
++				addr += " + " + R32(op.rs3);
++			switch (op.size)
++			{
++			case 1: out << "\t" << u32Lvalue(op.rd) << " = (u32)aot_read8sx(" << addr << ");\n"; break;
++			case 2: out << "\t" << u32Lvalue(op.rd) << " = (u32)aot_read16sx(" << addr << ");\n"; break;
++			case 4: out << "\t" << u32Lvalue(op.rd) << " = aot_read32(" << addr << ");\n"; break;
++			case 8:
++				if (!op.rd.is_reg()) { fail("read64 dst"); return; }
++				out << "\t" << R64(op.rd) << " = aot_read64(" << addr << ");\n";
++				break;
++			default: fail("readm size");
++			}
++			break;
++		}
++		case shop_writem:
++		{
++			std::string addr = u32Expr(op.rs1);
++			if (op.rs3.is_imm())
++				addr += " + " + hex(op.rs3._imm);
++			else if (op.rs3.is_reg())
++				addr += " + " + R32(op.rs3);
++			switch (op.size)
++			{
++			case 1: out << "\taot_write8(" << addr << ", (u8)" << u32Expr(op.rs2) << ");\n"; break;
++			case 2: out << "\taot_write16(" << addr << ", (u16)" << u32Expr(op.rs2) << ");\n"; break;
++			case 4: out << "\taot_write32(" << addr << ", " << u32Expr(op.rs2) << ");\n"; break;
++			case 8:
++				if (!op.rs2.is_reg()) { fail("write64 src"); return; }
++				out << "\taot_write64(" << addr << ", " << R64(op.rs2) << ");\n";
++				break;
++			default: fail("writem size");
++			}
++			break;
++		}
++		default:
++			// everything else has a portable canonical implementation
++			shil_chf[op.op](&op);
++			break;
++		}
++	}
++
++	std::string emitBlock(RuntimeBlockInfo *block, const std::string &fname)
++	{
++		out.str("");
++		failed = false;
++		out << "// " << hex(block->vaddr) << " fpscr " << hex(block->fpu_cfg.full)
++			<< " ops " << block->oplist.size() << " sh4 " << block->sh4_code_size << " bytes\n";
++		out << "static void " << fname << "(Sh4Context *ctx)\n{\n";
++		out << "\tctx->cycle_counter -= " << block->guest_cycles << ";\n";
++		Sh4Dynarec *saved = sh4Dynarec;
++		sh4Dynarec = this;
++		for (shil_opcode &op : block->oplist)
++		{
++			emitOp(block, op);
++			if (failed)
++				break;
++		}
++		sh4Dynarec = saved;
++		switch (block->BlockType)
++		{
++		case BET_StaticJump:
++		case BET_StaticCall:
++			out << "\tctx->pc = " << hex(block->BranchBlock) << ";\n";
++			break;
++		case BET_Cond_0:
++		case BET_Cond_1:
++			out << "\tctx->pc = (" << (block->has_jcond ? "ctx->jdyn" : "ctx->sr.T") << " == "
++				<< (block->BlockType & 1) << ") ? " << hex(block->BranchBlock) << " : " << hex(block->NextBlock) << ";\n";
++			break;
++		case BET_DynamicJump:
++		case BET_DynamicCall:
++		case BET_DynamicRet:
++			out << "\tctx->pc = ctx->jdyn;\n";
++			break;
++		case BET_DynamicIntr:
++			out << "\tctx->pc = ctx->jdyn;\n\taot_update_intc();\n";
++			break;
++		case BET_StaticIntr:
++			out << "\tctx->pc = " << hex(block->NextBlock) << ";\n\taot_update_intc();\n";
++			break;
++		default:
++			fail("block end type");
++		}
++		out << "}\n\n";
++		return out.str();
++	}
++
++private:
++	std::vector<std::string> args;
++	std::vector<std::pair<CanonicalParamType, const shil_param *>> rets;
++	std::string callee;
++};
++
++AotEmitter emitter;
++FILE *dumpFile;
++std::set<std::tuple<u32, u32, u32>> dumped;
++std::mutex dumpMutex;
++bool dumpChecked;
++
++u32 fnv1a(u32 addr, u32 size)
++{
++	u32 h = 2166136261u;
++	for (u32 i = 0; i < size; i += 2)
++	{
++		u16 op = IReadMem16(addr + i);
++		h = (h ^ (op & 0xff)) * 16777619u;
++		h = (h ^ (op >> 8)) * 16777619u;
++	}
++	return h;
++}
++
++} // namespace
++
++void aot_dump_close()
++{
++	if (dumpFile != nullptr)
++	{
++		fclose(dumpFile);
++		dumpFile = nullptr;
++	}
++}
++
++bool aot_dump_enabled()
++{
++	// also on when running AOT code, so that fallback blocks are decoded identically
++	extern bool aot_executor_enabled();
++	static const bool enabled = getenv("VNBA_AOT_DUMP") != nullptr || aot_executor_enabled();
++	return enabled;
++}
++
++// Called by the dynarec driver for every block about to be compiled.
++bool aot_static_generating;	// set by aot_static_generate()
++
++void aot_dump_block(RuntimeBlockInfo *block)
++{
++	// builder mode: only the static decoder's blocks (not the BIOS boot executed before it)
++	static const bool generateMode = getenv("VNBA_GENERATE") != nullptr;
++	if (generateMode && !aot_static_generating)
++		return;
++	std::lock_guard<std::mutex> lock(dumpMutex);
++	if (!dumpChecked)
++	{
++		dumpChecked = true;
++		const char *path = getenv("VNBA_AOT_DUMP");
++		if (path != nullptr)
++		{
++			dumpFile = fopen(path, "a");
++			INFO_LOG(DYNAREC, "AOT dump to %s: %s", path, dumpFile ? "ok" : "failed");
++		}
++	}
++	if (dumpFile == nullptr)
++		return;
++	u32 fpu = block->fpu_cfg.full & 0x00180003; // FR is resolved at runtime; PR, SZ, RM shape decoding
++	u32 hash = fnv1a(block->addr, block->sh4_code_size);
++	if (!dumped.insert({block->vaddr, fpu, hash}).second)
++		return;
++	char fname[64];
++	snprintf(fname, sizeof(fname), "b_%08X_%06X_%08X", block->vaddr, fpu, hash);
++	std::string code = emitter.emitBlock(block, fname);
++	if (emitter.failed)
++	{
++		fprintf(dumpFile, "//! FAILED %08X %06X: %s\n", block->vaddr, fpu, emitter.failReason.c_str());
++	}
++	else
++	{
++		fprintf(dumpFile, "//@BLOCK %08X %06X %08X %u %s\n", block->vaddr, fpu, hash, block->sh4_code_size, fname);
++		fputs(code.c_str(), dumpFile);
++	}
++	fflush(dumpFile);
++}
+diff --git a/core/hw/sh4/dyna/blockmanager.cpp b/core/hw/sh4/dyna/blockmanager.cpp
+index e297dc56..0e8415b2 100644
+--- a/core/hw/sh4/dyna/blockmanager.cpp
++++ b/core/hw/sh4/dyna/blockmanager.cpp
+@@ -516,9 +516,13 @@ void RuntimeBlockInfo::SetProtectedFlags()
+ 	}
+ }
+ 
++bool (*aot_ram_write_hook)(u32 addr);
++
+ void bm_RamWriteAccess(u32 addr)
+ {
+ 	addr &= RAM_MASK;
++	if (aot_ram_write_hook != nullptr && aot_ram_write_hook(addr))
++		return;
+ 	if (unprotected_pages[addr / PAGE_SIZE])
+ 		return;
+ 
+diff --git a/core/hw/sh4/dyna/driver.cpp b/core/hw/sh4/dyna/driver.cpp
+index ece8970d..d85b2c34 100644
+--- a/core/hw/sh4/dyna/driver.cpp
++++ b/core/hw/sh4/dyna/driver.cpp
+@@ -99,6 +99,8 @@ void Sh4Recompiler::Run()
+ }
+ 
+ void AnalyseBlock(RuntimeBlockInfo* blk);
++void aot_dump_block(RuntimeBlockInfo* blk);
++bool aot_executor_enabled();
+ 
+ bool RuntimeBlockInfo::Setup(u32 rpc,fpscr_t rfpu_cfg)
+ {
+@@ -146,7 +148,12 @@ bool RuntimeBlockInfo::Setup(u32 rpc,fpscr_t rfpu_cfg)
+ 		Do_Exception(rpc, ex.expEvn);
+ 		return false;
+ 	}
+-	SetProtectedFlags();
++	// The AOT executor only decodes blocks (cycle-exact fallback); it tracks code pages itself and
++	// must not register these temporary blocks with the dynarec block manager.
++	if (aot_executor_enabled())
++		read_only = false;
++	else
++		SetProtectedFlags();
+ 
+ 	AnalyseBlock(this);
+ 
+@@ -180,6 +187,7 @@ static DynarecCodeEntryPtr compilePC(u32 blockcheck_failures)
+ 	}
+ 	bool do_opts = !rbi->temp_block;
+ 	bool block_check = !rbi->read_only;
++	aot_dump_block(rbi);
+ 	sh4Dynarec->compile(rbi, block_check, do_opts);
+ 	verify(rbi->code != nullptr);
+ 
+diff --git a/core/hw/sh4/dyna/shil_canonical.h b/core/hw/sh4/dyna/shil_canonical.h
+index a1be200c..f9cee7c4 100644
+--- a/core/hw/sh4/dyna/shil_canonical.h
++++ b/core/hw/sh4/dyna/shil_canonical.h
+@@ -26,10 +26,16 @@
+ 	#define SHIL_START
+ 	#define SHIL_END
+ 
++	#ifndef AOT_NO_CANON_REG
++	#include "aot_canon_reg.h"
++	#define shil_opc(name) struct shil_opcl_##name { static constexpr const char *aot_opname = "shil_opcl_" #name;
++	#define shil_canonical(rv,name,args,code) struct name { static rv impl args { code } }; \
++		static inline AotCanonReg aot_reg_##name{(void *)&name::impl, aot_opname, #name};
++	#else
+ 	#define shil_opc(name) struct shil_opcl_##name { 
+-	#define shil_opc_end() };
+-
+ 	#define shil_canonical(rv,name,args,code) struct name { static rv impl args { code } };
++	#endif
++	#define shil_opc_end() };
+ 	
+ 	#define shil_cf_arg_u32(x) sh4Dynarec->canonParam(op, &op->x, CPT_u32);
+ 	#define shil_cf_arg_f32(x) sh4Dynarec->canonParam(op, &op->x, CPT_f32);
+diff --git a/core/hw/sh4/dyna/ssa.cpp b/core/hw/sh4/dyna/ssa.cpp
+index 6df234d0..4e2d41cc 100644
+--- a/core/hw/sh4/dyna/ssa.cpp
++++ b/core/hw/sh4/dyna/ssa.cpp
+@@ -18,6 +18,7 @@
+     You should have received a copy of the GNU General Public License
+     along with reicast.  If not, see <https://www.gnu.org/licenses/>.
+  */
++bool aot_dump_enabled();
+ #include "build.h"
+ #if FEAT_SHREC != DYNAREC_NONE
+ #include "blockmanager.h"
+@@ -488,7 +489,7 @@ void SSAOptimizer::ConstPropPass()
+ 				// If we know the address to read and it's in the same memory page(s) as the block
+ 				// and if those pages are read-only, then we can directly read the memory at compile time
+ 				// and propagate the read value as a constant.
+-				if (op.op == shop_readm  && block->read_only
++				if (op.op == shop_readm  && block->read_only && !aot_dump_enabled()
+ 						&& (op.rs1._imm >> 12) >= (block->vaddr >> 12)
+ 						&& (op.rs1._imm >> 12) <= ((block->vaddr + block->sh4_code_size - 1) >> 12)
+ 						&& op.size <= 4)
+@@ -957,7 +958,8 @@ void SSAOptimizer::WriteAfterWritePass()
+ 
+ bool SSAOptimizer::skipSingleBranchTarget(u32& addr, bool updateCycles)
+ {
+-	if (addr == NullAddress)
++	// AOT blocks may only depend on the guest bytes they hash
++	if (addr == NullAddress || aot_dump_enabled())
+ 		return false;
+ 	bool success = false;
+ 	const u32 start_page = block->vaddr >> 12;
+diff --git a/core/hw/sh4/sh4_interpreter.h b/core/hw/sh4/sh4_interpreter.h
+index 1b2dddb1..1206143e 100644
+--- a/core/hw/sh4/sh4_interpreter.h
++++ b/core/hw/sh4/sh4_interpreter.h
+@@ -23,9 +23,10 @@ public:
+ protected:
+ 	Sh4Context *ctx = nullptr;
+ 
+-private:
++protected:
+ 	void ExecuteOpcode(u16 op);
+ 	u16 ReadNexOp();
++private:
+ 
+ 	Sh4Cycles sh4cycles{CPU_RATIO};
+ 	// SH4 underclock factor when using the interpreter so that it's somewhat usable
+-- 
+2.56.0.windows.2
+

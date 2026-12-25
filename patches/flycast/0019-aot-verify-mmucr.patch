@@ -1,0 +1,51 @@
+From 46bfdc51190b138413ce1e51f76aac53d71894f6 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 09:45:19 +0100
+Subject: [PATCH] fix(aot): verify mode keeps journaling after an MMUCR write
+
+mmu::setState replaces the memory handlers; a recorded write now re-captures them as it does the store-queue handler, and every verified block takes the current handlers as the real ones.
+---
+SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
+ core/hw/sh4/aot/aot_executor.cpp | 17 ++++++++++++-----
+ 1 file changed, 12 insertions(+), 5 deletions(-)
+
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+index 8dff7e54..514838e7 100644
+--- a/core/hw/sh4/aot/aot_executor.cpp
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -110,9 +110,17 @@ u16 DYNACALL recRead16(u32 a) { u16 v = realRead16(a); journal.push_back({a, 2,
+ u32 DYNACALL recRead32(u32 a) { u32 v = realRead32(a); journal.push_back({a, 4, v, false}); return v; }
+ u64 DYNACALL recRead64(u32 a) { u64 v = realRead64(a); journal.push_back({a, 8, v, false}); return v; }
+ void DYNACALL recSqWrite(u32 a, Sh4Context *c) { journal.push_back({a, 32, sqHash(a, c), true}); realSqWrite(a, c); }
+-// a CCN_QACR write re-points doSqWrite (setSqwHandler): keep journaling store-queue flushes through the new handler
++void setMemHandlers(int mode);
++// a CCN_QACR write re-points doSqWrite (setSqwHandler), a CCN_MMUCR write the memory handlers (mmu::setState ->
++// SetMemoryHandlers): keep journaling through the new handlers, and restore those after the block
+ inline void keepSqRecording()
+ {
++	if (ReadMem8 != recRead8)
++	{
++		realRead8 = ReadMem8; realRead16 = ReadMem16; realRead32 = ReadMem32; realRead64 = ReadMem64;
++		realWrite8 = WriteMem8; realWrite16 = WriteMem16; realWrite32 = WriteMem32; realWrite64 = WriteMem64;
++		setMemHandlers(1);
++	}
+ 	if (Sh4cntx.doSqWrite != recSqWrite)
+ 	{
+ 		realSqWrite = Sh4cntx.doSqWrite;
+@@ -503,10 +511,9 @@ private:
+ 	// version from the same state replaying those accesses, and compare the results.
+ 	void verifyBlock(const AotBlockEntry& e)
+ 	{
+-		if (realRead8 == nullptr) {
+-			realRead8 = ReadMem8; realRead16 = ReadMem16; realRead32 = ReadMem32; realRead64 = ReadMem64;
+-			realWrite8 = WriteMem8; realWrite16 = WriteMem16; realWrite32 = WriteMem32; realWrite64 = WriteMem64;
+-		}
++		// every block: an MMU change outside a verified block also replaces the handlers
++		realRead8 = ReadMem8; realRead16 = ReadMem16; realRead32 = ReadMem32; realRead64 = ReadMem64;
++		realWrite8 = WriteMem8; realWrite16 = WriteMem16; realWrite32 = WriteMem32; realWrite64 = WriteMem64;
+ 		alignas(64) static Sh4Context snap, ref;
+ 		memcpy(&snap, ctx, sizeof(Sh4Context));
+ 		realSqWrite = ctx->doSqWrite;
+-- 
+2.56.0.windows.2
+

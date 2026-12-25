@@ -1,0 +1,126 @@
+From 28fbbdfbdc88d691a5ec16ca3506d5f5d3dab604 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 11:30:24 +0100
+Subject: [PATCH] fix(aot): the fallback holds the block time for TMU reads
+
+Generated blocks and the JIT charge a block's cycles up front, so a TCNT read anywhere in the block sees one time. The interpreter fallback charged each instruction as it ran, so a TCNT read at instruction k saw a later time, and module and all-fallback runs parted at the game's TCNT0 wait loop. interpretBlock now restores the counter after each instruction.
+---
+ core/hw/sh4/aot/aot_executor.cpp | 16 +++++++++----
+ tests/src/AotStaticTest.cpp      | 41 ++++++++++++++++++++++++++++++++
+ 2 files changed, 53 insertions(+), 4 deletions(-)
+
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+index 6c82d313..47c4677c 100644
+--- a/core/hw/sh4/aot/aot_executor.cpp
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -275,6 +275,8 @@ public:
+ 
+ 	// test hook: verify one block from the current context, return the mismatch count so far
+ 	u64 verifyOne(const AotBlockEntry& e) { verifyBlock(e); return mismatches; }
++	// test hook: run one block (precompiled or fallback)
++	void stepOne() { Instance = this; step(); Instance = nullptr; }
+ 
+ 	void Term() override
+ 	{
+@@ -450,10 +452,12 @@ private:
+ 		runFallback(pc, fpu);
+ 	}
+ 
+-	// Interpret the guest instructions of one block [vaddr, vaddr + size)
++	// Interpret the guest instructions of one block [vaddr, vaddr + size). The cycle counter stays at its entry
++	// value, as in a generated block and the JIT (charged up front): a TMU read sees one time for the whole block.
+ 	void interpretBlock(u32 vaddr, u32 size, bool withTrace)
+ 	{
+ 		const u32 end = vaddr + size;
++		const int cc = ctx->cycle_counter;
+ 		if (withTrace)
+ 			trace.clear();
+ 		for (int guard = 0; guard < 4096; guard++)
+@@ -465,6 +469,7 @@ private:
+ 			u32 t = OpDesc[op]->type;
+ 			u32 len = ((t & WritesPC) && (t & Delayslot)) ? 4 : 2;
+ 			ExecuteOpcode(ReadNexOp());
++			ctx->cycle_counter = cc;
+ 			if (ctx->pc < vaddr || ctx->pc >= end)
+ 				break;
+ 			// a not-taken delayed conditional branch leaves its delay slot to the next step
+@@ -501,10 +506,8 @@ private:
+ 			if (missLog)
+ 				fprintf(missLog, "%08x %06x %08x %u frame-run %llu\n", pc, fpu, fb.hash, fb.size, (unsigned long long)blockRuns);
+ 		}
+-		const int cc = ctx->cycle_counter - fb.cycles;	// the dynarec charges the whole block up front
+-		ctx->cycle_counter = cc;
++		ctx->cycle_counter -= fb.cycles;	// the dynarec charges the whole block up front
+ 		interpretBlock(pc, fb.size, false);
+-		ctx->cycle_counter = cc;
+ 		interpOps++;
+ 		if (fb.intr)
+ 			UpdateINTC();
+@@ -664,3 +667,8 @@ u64 aot_verify_block(Sh4Executor *ex, const AotBlockEntry& e)
+ {
+ 	return static_cast<Sh4AotExecutor *>(ex)->verifyOne(e);
+ }
++
++void aot_step(Sh4Executor *ex)
++{
++	static_cast<Sh4AotExecutor *>(ex)->stepOne();
++}
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+index c1ae246d..714ca155 100644
+--- a/tests/src/AotStaticTest.cpp
++++ b/tests/src/AotStaticTest.cpp
+@@ -7,6 +7,7 @@
+ #include "hw/sh4/sh4_core.h"
+ #include "hw/sh4/sh4_interrupts.h"
+ #include "hw/sh4/sh4_mem.h"
++#include "hw/sh4/sh4_sched.h"
+ #include "hw/sh4/aot/aot_game.h"
+ #include "hw/sh4/aot/aot_runtime.h"
+ #include "hw/sh4/sh4_if.h"
+@@ -291,3 +292,43 @@ TEST(AotExecutorTest, VerifyTakesTheDeferredInterruptBeforeComparing)
+ 	aot_ram_write_hook = nullptr;
+ 	emu.term();
+ }
++
++void aot_step(Sh4Executor *ex);
++
++// A block with no precompiled entry runs on the fallback interpreter. Like a generated block and the JIT, it
++// charges the block's cycles up front and keeps that time for the whole block: a TCNT0 read after 32 nops sees
++// the same timer value as a read after the block (the per-instruction charge made it later, so lower).
++TEST(AotExecutorTest, FallbackHoldsTheBlockTimeForTimerReads)
++{
++	emu.init(DC_PLATFORM_NAOMI);
++	Sh4Executor *ex = Get_Sh4AotExecutor();
++	ex->Init();
++	Sh4Context *ctx = &p_sh4rcb->cntx;
++	u32 a = 0x0C010000;
++	for (int i = 0; i < 32; i++, a += 2)
++		addrspace::write16(a, 0x0009);	// nop
++	addrspace::write16(a, 0x6212);	// mov.l @r1,r2
++	addrspace::write16(a + 2, 0xAFFE);	// bra $
++	addrspace::write16(a + 4, 0x0009);	// nop
++	SetMemoryHandlers();	// set when a game loads
++	ctx->sr.setFull(0x600000F0);
++	UpdateSR();
++	WriteMem16(0xFFD80010, 0);	// TCR0: 4 cycles per tick
++	WriteMem32(0xFFD8000C, 0xFFFFFFFF);	// TCNT0
++	WriteMem8(0xFFD80004, 1);	// TSTR: start TMU0
++	ctx->r[1] = 0xFFD8000C;
++	ctx->pc = 0x0C010000;
++	ctx->cycle_counter = SH4_TIMESLICE;
++	aot_step(ex);
++	EXPECT_EQ(ctx->pc, a + 2);
++	EXPECT_LT(ctx->cycle_counter, SH4_TIMESLICE - 16);	// the block was charged
++	const u32 after = ReadMem32(0xFFD8000C);
++	EXPECT_EQ(ctx->r[2], after);
++	ctx->cycle_counter -= 64;
++	EXPECT_LT(ReadMem32(0xFFD8000C), after);	// the timer runs
++	WriteMem8(0xFFD80004, 0);
++	ex->Term();
++	delete ex;
++	aot_ram_write_hook = nullptr;
++	emu.term();
++}
+-- 
+2.56.0.windows.2
+

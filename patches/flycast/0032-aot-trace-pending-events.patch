@@ -1,0 +1,149 @@
+From 2fb4c3719af7879bd66f2a25a2b17bfd10406428 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Thu, 10 Dec 2026 00:32:25 +0100
+Subject: [PATCH] feat(aot): the trace device block carries the pending
+ scheduler events
+
+Keys 3-5 after the SPG keys, only while scheduled: signed cycles from the snapshot's slice-end tick to the due time of the render-done, the NAOMI GD-DMA step and the maple DMA end. A free run in rt then raises the render-done the oracle had pending at the snapshot instead of waiting out the game's timeout. Still trace version 3: the keys are optional entries of the same block.
+---
+ core/hw/naomi/naomi.cpp           |  6 ++++++
+ core/hw/sh4/aot/aot_trace.cpp     | 12 ++++++++++++
+ core/hw/sh4/aot/aot_trace.h       |  5 +++--
+ core/hw/sh4/sh4_sched.cpp         |  8 ++++++++
+ tests/src/AotTraceDevicesTest.cpp | 29 +++++++++++++++++++++++++++++
+ 5 files changed, 58 insertions(+), 2 deletions(-)
+
+diff --git a/core/hw/naomi/naomi.cpp b/core/hw/naomi/naomi.cpp
+index f9fe741b..c7d9b124 100644
+--- a/core/hw/naomi/naomi.cpp
++++ b/core/hw/naomi/naomi.cpp
+@@ -117,6 +117,12 @@ void WriteMem_naomi(u32 address, u32 data, u32 size)
+ 	CurrentCartridge->WriteMem(address, data, size);
+ }
+ 
++// AOT trace snapshot (aot_trace.cpp): the GD-DMA's scheduler event
++int naomi_trace_dma_schid()
++{
++	return dmaSchedId;
++}
++
+ static int naomiDmaSched(int tag, int sch_cycl, int jitter, void *arg)
+ {
+ 	u32 start = SB_GDSTARD;
+diff --git a/core/hw/sh4/aot/aot_trace.cpp b/core/hw/sh4/aot/aot_trace.cpp
+index 72d4da7f..899b384c 100644
+--- a/core/hw/sh4/aot/aot_trace.cpp
++++ b/core/hw/sh4/aot/aot_trace.cpp
+@@ -193,6 +193,10 @@ void snapshot(u64 slice, u32 digest)
+ 
+ s64 tmu_trace_tcnt(u32 ch, u64 at);	// tmu.cpp
+ void spg_trace_state(u32& line, s64& nextLine);	// spg.cpp
++int sh4_sched_trace_remaining(int id);	// sh4_sched.cpp
++int naomi_trace_dma_schid();	// naomi.cpp
++extern int render_end_schid;	// spg.cpp
++extern int maple_schid;	// maple_if.cpp
+ 
+ void aot_trace_put_devices(std::vector<u8>& out)
+ {
+@@ -218,6 +222,14 @@ void aot_trace_put_devices(std::vector<u8>& out)
+ 	spg_trace_state(line, nextLine);
+ 	regs.emplace_back(1, line);
+ 	regs.emplace_back(2, (u64)(nextLine - SH4_TIMESLICE));	// the tick runs SH4_TIMESLICE after this point
++	// pending scheduler events, cycles from the tick to their due time: 3 render-done, 4 GD-DMA step, 5 maple DMA end
++	const std::pair<u32, int> events[] = { { 3, render_end_schid }, { 4, naomi_trace_dma_schid() }, { 5, maple_schid } };
++	for (const auto& [key, id] : events)
++	{
++		const int left = sh4_sched_trace_remaining(id);
++		if (left >= 0)
++			regs.emplace_back(key, (u64)((s64)left - SH4_TIMESLICE));
++	}
+ 	const u32 n = (u32)regs.size();
+ 	const u8 *p = (const u8 *)&n;
+ 	out.insert(out.end(), p, p + 4);
+diff --git a/core/hw/sh4/aot/aot_trace.h b/core/hw/sh4/aot/aot_trace.h
+index dde14f74..ebdec555 100644
+--- a/core/hw/sh4/aot/aot_trace.h
++++ b/core/hw/sh4/aot/aot_trace.h
+@@ -24,8 +24,9 @@ inline void aot_trace_dimm_mailbox() { aot_trace_ram(0x0C01FC00, 0x144); }
+ void aot_trace_interrupt(u16 intEvn);	// UpdateINTC takes an interrupt
+ // The snapshot's device block (trace version 3): u32 n, then n x (u32 address, u64 value): the SB registers
+ // 005f6800-005f7cfc, the PVR registers 005f8000-005f9ffc, CCN, INTC, DMAC and TMU (TCNT as a read sees it,
+-// signed), then two keys below 0x100: 1 = the SPG line of the last SPG event, 2 = signed cycles from the
+-// snapshot's slice-end tick to the start of the line after it
++// signed), then keys below 0x100: 1 = the SPG line of the last SPG event, 2 = signed cycles from the
++// snapshot's slice-end tick to the start of the line after it; then, only while scheduled, signed cycles from that
++// tick to the due time of 3 = render-done, 4 = the NAOMI GD-DMA step, 5 = the maple DMA end
+ void aot_trace_put_devices(std::vector<u8>& out);
+ void aot_trace_slice(u64 slice, u32 digest);	// UpdateSystem_INTC entry, before the digest step
+ size_t aot_trace_tick_begin(u64 slice);	// around the scheduler tick of a slice end
+diff --git a/core/hw/sh4/sh4_sched.cpp b/core/hw/sh4/sh4_sched.cpp
+index b8d73abc..b6a6fc2f 100755
+--- a/core/hw/sh4/sh4_sched.cpp
++++ b/core/hw/sh4/sh4_sched.cpp
+@@ -145,6 +145,14 @@ int sh4_sched_since_request(int id)
+ 	return sh4_sched_now() - sch_list[id].start;
+ }
+ 
++// the AOT trace snapshot's pending events: cycles from now to `id`'s due time, -1 when it is not scheduled
++int sh4_sched_trace_remaining(int id)
++{
++	if (id < 0 || sch_list[id].end == -1)
++		return -1;
++	return (int)sh4_sched_remaining(sch_list[id], sh4_sched_now());
++}
++
+ bool sh4_sched_is_scheduled(int id)
+ {
+ 	return sch_list[id].end != -1;
+diff --git a/tests/src/AotTraceDevicesTest.cpp b/tests/src/AotTraceDevicesTest.cpp
+index 0dfe33c5..9f51d841 100644
+--- a/tests/src/AotTraceDevicesTest.cpp
++++ b/tests/src/AotTraceDevicesTest.cpp
+@@ -9,10 +9,29 @@
+ #include "hw/sh4/modules/ccn.h"
+ #include "hw/sh4/modules/dmac.h"
+ #include "hw/sh4/sh4_mmr.h"
++#include "hw/sh4/sh4_sched.h"
+ #include <cstring>
+ #include <map>
+ #include <vector>
+ 
++extern int render_end_schid;	// spg.cpp
++
++// the device block's entries in order
++static std::vector<std::pair<u32, u64>> putDevices()
++{
++	std::vector<u8> out;
++	aot_trace_put_devices(out);
++	u32 n;
++	memcpy(&n, out.data(), 4);
++	std::vector<std::pair<u32, u64>> regs(n);
++	for (u32 i = 0; i < n; i++)
++	{
++		memcpy(&regs[i].first, &out[4 + 12 * i], 4);
++		memcpy(&regs[i].second, &out[8 + 12 * i], 8);
++	}
++	return regs;
++}
++
+ TEST(AotTraceDevicesTest, DeviceBlockRoundTrip)
+ {
+ 	emu.init(DC_PLATFORM_NAOMI);
+@@ -51,4 +70,14 @@ TEST(AotTraceDevicesTest, DeviceBlockRoundTrip)
+ 	EXPECT_EQ(order[n - 2], 1u) << "SPG line key";
+ 	EXPECT_EQ(order[n - 1], 2u) << "SPG next-line key";
+ 	EXPECT_LT(regs[1], 1024u);
++
++	// key 3: the render-done pending at the snapshot, as cycles from the next slice-end tick (keys 4 and 5,
++	// GD-DMA and maple, appear only while scheduled: not after init)
++	sh4_sched_request(render_end_schid, 139424 + SH4_TIMESLICE);
++	auto pending = putDevices();
++	ASSERT_EQ(pending.size(), n + 1);
++	EXPECT_EQ(pending[n].first, 3u) << "render-done key after the SPG keys";
++	EXPECT_EQ((s64)pending[n].second, 139424);
++	sh4_sched_request(render_end_schid, -1);
++	EXPECT_EQ(putDevices().size(), n) << "no key for an event not scheduled";
+ }
+-- 
+2.56.0.windows.2
+

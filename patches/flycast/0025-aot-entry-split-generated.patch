@@ -1,0 +1,125 @@
+From 1eeafadf312dfa1d8033f79aae665c00b211e37e Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Wed, 9 Dec 2026 12:25:31 +0100
+Subject: [PATCH] fix(aot): the entry split starts when the game's block runs
+ at the entry
+
+The BIOS runs its RAM copy at the entry address before it loads the game, so the split armed on the BIOS's fallback block and counted the boot as after the entry. It now arms on a generated block at the entry, whose bytes only the game matches, and a reset starts it over.
+---
+ core/hw/sh4/aot/aot_executor.cpp | 16 +++++++++++++--
+ tests/src/AotStaticTest.cpp      | 35 ++++++++++++++++++++++----------
+ 2 files changed, 38 insertions(+), 13 deletions(-)
+
+diff --git a/core/hw/sh4/aot/aot_executor.cpp b/core/hw/sh4/aot/aot_executor.cpp
+index 15c8332d..7a935c18 100644
+--- a/core/hw/sh4/aot/aot_executor.cpp
++++ b/core/hw/sh4/aot/aot_executor.cpp
+@@ -278,6 +278,8 @@ public:
+ 	u64 verifyOne(const AotBlockEntry& e) { verifyBlock(e); return mismatches; }
+ 	// test hook: run one block (precompiled or fallback)
+ 	void stepOne() { Instance = this; step(); Instance = nullptr; }
++	// test hook: run one precompiled block
++	void runOne(const AotBlockEntry& e) { Instance = this; runBlock(e); Instance = nullptr; }
+ 	// test hook: program fallbacks in all and after the game entry
+ 	std::pair<u64, u64> programFallbackCounts() const { return { programFallbacks, entryFallbacks }; }
+ 
+@@ -331,6 +333,9 @@ public:
+ 		aot_ram = addrspace::virtmemEnabled() ? addrspace::ram_base + 0x0C000000 : &mem_b[0];
+ 		aot_ram_mask = RAM_MASK;
+ 		aot_module_sync();	// the game module keeps its own copy of the RAM pointer
++		// a reset boots the BIOS again: the entry split starts over
++		entryFallbacks = 0;
++		entryBlockRuns = ~0ull;
+ 		ResetCache();
+ 	}
+ 
+@@ -367,6 +372,10 @@ public:
+ private:
+ 	inline void runBlock(const AotBlockEntry& e)
+ 	{
++		// the game entry is reached when the game's own block runs there: the BIOS runs its RAM copy at the same
++		// address before it loads the game, and its bytes match no generated block
++		if (AOT_UNLIKELY(entryBlockRuns == ~0ull) && (e.vaddr & 0x1FFFFFFF) == aot_game_info().entry)
++			entryBlockRuns = blockRuns;
+ 		blockRuns++;
+ 		if (AOT_UNLIKELY(verify))
+ 			verifyBlock(e);
+@@ -420,8 +429,6 @@ private:
+ 	inline void step()
+ 	{
+ 		const u32 pc = ctx->pc;
+-		if (AOT_UNLIKELY(entryBlockRuns == ~0ull) && (pc & 0x1FFFFFFF) == aot_game_info().entry)
+-			entryBlockRuns = blockRuns;
+ 		const u32 fpu = ctx->fpscr.full & FPU_MASK;
+ 		Slot *const *page = pageDir[pc >> 12].get();
+ 		Slot *sp = page != nullptr ? page[(pc & 0xfff) >> 1] : nullptr;
+@@ -692,6 +699,11 @@ void aot_step(Sh4Executor *ex)
+ 	static_cast<Sh4AotExecutor *>(ex)->stepOne();
+ }
+ 
++void aot_run_block(Sh4Executor *ex, const AotBlockEntry& e)
++{
++	static_cast<Sh4AotExecutor *>(ex)->runOne(e);
++}
++
+ std::pair<u64, u64> aot_program_fallbacks(Sh4Executor *ex)
+ {
+ 	return static_cast<Sh4AotExecutor *>(ex)->programFallbackCounts();
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+index 8a29634e..9f9afb6b 100644
+--- a/tests/src/AotStaticTest.cpp
++++ b/tests/src/AotStaticTest.cpp
+@@ -335,9 +335,13 @@ TEST(AotExecutorTest, FallbackHoldsTheBlockTimeForTimerReads)
+ }
+ 
+ std::pair<u64, u64> aot_program_fallbacks(Sh4Executor *ex);
++void aot_run_block(Sh4Executor *ex, const AotBlockEntry& e);
+ 
+-// Program fallbacks are counted in all and from the first time pc reaches the game entry: the boot code before
+-// the entry has no generated blocks by design, so only the second count measures the module's coverage.
++static void entryBlock(Sh4Context *ctx) { ctx->pc = 0x0C010010; }	// bra $; nop
++
++// Program fallbacks split at the game entry, which counts when the game's own (generated) block runs there: the
++// BIOS runs a fallback block at the entry address before it loads the game (review round 3 B1). A reset boots
++// the BIOS again and starts the split over (M4).
+ TEST(AotExecutorTest, ProgramFallbacksSplitAtTheGameEntry)
+ {
+ 	emu.init(DC_PLATFORM_NAOMI);
+@@ -351,16 +355,25 @@ TEST(AotExecutorTest, ProgramFallbacksSplitAtTheGameEntry)
+ 		addrspace::write16(a, 0xAFFE);	// bra $
+ 		addrspace::write16(a + 2, 0x0009);	// nop
+ 	}
+-	ctx->sr.setFull(0x600000F0);
+-	UpdateSR();
+-	ctx->cycle_counter = SH4_TIMESLICE;
+-	ctx->pc = 0x0C010000;
+-	aot_step(ex);
++	auto fallback = [&](u32 pc) {
++		ctx->sr.setFull(0x600000F0);
++		UpdateSR();
++		ctx->cycle_counter = SH4_TIMESLICE;
++		ctx->pc = pc;
++		aot_step(ex);
++	};
++	fallback(0x0C010000);
+ 	EXPECT_EQ(aot_program_fallbacks(ex), std::make_pair(u64{1}, u64{0}));
+-	ctx->pc = 0xAC010010;	// the entry through another mirror: compared as physical addresses
+-	aot_step(ex);
+-	aot_step(ex);
+-	EXPECT_EQ(aot_program_fallbacks(ex), std::make_pair(u64{3}, u64{2}));
++	fallback(0x0C010010);	// the BIOS's block at the entry address
++	EXPECT_EQ(aot_program_fallbacks(ex), std::make_pair(u64{2}, u64{0}));
++	// the game's block at the entry, through another mirror: compared as physical addresses
++	aot_run_block(ex, AotBlockEntry{ 0xAC010010, 0, 0, 4, entryBlock });
++	fallback(0x0C010000);
++	fallback(0x0C010010);
++	EXPECT_EQ(aot_program_fallbacks(ex), std::make_pair(u64{4}, u64{2}));
++	ex->Reset();
++	fallback(0x0C010000);
++	EXPECT_EQ(aot_program_fallbacks(ex), std::make_pair(u64{5}, u64{0}));
+ 	ex->Term();
+ 	delete ex;
+ 	aot_ram_write_hook = nullptr;
+-- 
+2.56.0.windows.2
+

@@ -1,0 +1,8 @@
+# game_0C020000.bin: first anchors from run 1 (Ghidra 12.2 auto-analysis). Format: address name  # evidence
+0x0c021000 game_entry                 # header gamePC
+0x0c021220 mloop_main_a               # references ../source/system/mloop.c and the DIMM board error texts
+0x0c0218e0 mloop_main_b               # references ../source/system/mloop.c
+0x0c14c700 dimm_comm_exchange         # only function touching NAOMI_DIMM_COMMAND/OFFSETL/PARAMETERL/H/STATUS (0xA05F703C-4C)
+0x0c031d80 net_port_59200_user        # literal 59200 in its pool (0x0c031e18)
+0x0c031a80 net_port_59300_user        # literal 59300 in its pool (0x0c031abc)
+0x0c024080 romfs_open_table           # references "ROM FILE SYSTEM"

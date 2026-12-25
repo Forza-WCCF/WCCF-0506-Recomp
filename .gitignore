@@ -1,0 +1,31 @@
+# Bring your own game: nothing original or derived from it is ever committed.
+*.chd
+*.zip
+*.7z
+*.bin
+*.pic
+*.iso
+*.cue
+*.gdi
+*.rom
+*.exe
+*.dll
+# analysis databases and projects
+*.gzf
+*.i64
+*.idb
+*.id0
+*.id1
+*.id2
+*.nam
+*.til
+*.gpr
+*.rep/
+*.asm
+# outputs
+extracted/
+build/
+orig/
+
+# Rust build dir (server-log; the crate is built with its own target folder)
+target/

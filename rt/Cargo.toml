@@ -1,0 +1,10 @@
+[package]
+name = "wccf-rt"
+version = "0.1.0"
+edition = "2024"
+license = "GPL-2.0-only"
+publish = false
+description = "rt-core (the SH-4 CPU core outside Flycast) from Rust, and rt-replay"
+
+[build-dependencies]
+cmake = "0.1"
