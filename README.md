@@ -14,6 +14,13 @@ The repository is useful beyond this one title: the SH-4 recompiler core, AOT ge
 TA parser, AICA sound device, GD-ROM extractor, Ghidra scripts and Flycast oracle patches are
 independent tools with documented interfaces (see "Reuse in other projects").
 
+## Related repositories
+
+- [Forza-WCCF](https://github.com/Forza-WCCF/Forza-WCCF): the main project and the 2005–06 network
+  link backend (`crates/vslink`).
+- [WCCF-0506-Network](https://github.com/Forza-WCCF/WCCF-0506-Network): launcher sample, Flycast
+  network patches, link recovery patch and network experiments for the same title.
+
 ## What is here
 
 | Path | What it is |
