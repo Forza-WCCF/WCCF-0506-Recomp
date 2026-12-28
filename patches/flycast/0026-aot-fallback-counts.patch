@@ -1,4 +1,4 @@
-From b465f939d5ee3abccbfc1cad6924e4f317513f0e Mon Sep 17 00:00:00 2001
+From 7bdedc60e666589ab717129c1f9a98ffeba6ba23 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 21:06:46 +0100
 Subject: [PATCH] feat(aot): count fallback runs per block and below the
@@ -132,5 +132,5 @@ index 9f9afb6b..dca1a482 100644
  	delete ex;
  	aot_ram_write_hook = nullptr;
 -- 
-2.56.0.windows.2
+2.47.3
 

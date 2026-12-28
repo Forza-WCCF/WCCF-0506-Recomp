@@ -1,4 +1,4 @@
-From 8829fc1a234ab9ea15f0ba114e382a311b0179bf Mon Sep 17 00:00:00 2001
+From a126e7249b3325f4518bf61788d8a7eff9d0caaa Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 21:51:19 +0100
 Subject: [PATCH] feat(pvr): VNBA_TA_HASH writes a per-frame hash of the TA
@@ -161,10 +161,10 @@ index 868616dc..0bffe5b2 100644
  void setDefaultRoundingMode();
  
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index c1040a5a..efbc1c96 100644
+index c0e3e9aa..190f83d6 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -29,6 +29,7 @@ target_sources(${PROJECT_NAME} PRIVATE
+@@ -32,6 +32,7 @@ target_sources(${PROJECT_NAME} PRIVATE
          src/Sh4InterpreterTest.cpp
          src/AotStaticTest.cpp
          src/SorterTest.cpp
@@ -241,5 +241,5 @@ index 00000000..1b74cea0
 +	emu.term();
 +}
 -- 
-2.56.0.windows.2
+2.47.3
 

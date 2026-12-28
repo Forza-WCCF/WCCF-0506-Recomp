@@ -1,4 +1,4 @@
-From f69aa812dd5eff95f6fe2ae9c26f26d0f8672cb1 Mon Sep 17 00:00:00 2001
+From 44d4920cd01fd78db2f0fa76b736b1450f162877 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 02:19:32 +0100
 Subject: [PATCH] fix(aot): verify mode journals store-queue data and keeps the
@@ -6,7 +6,6 @@ Subject: [PATCH] fix(aot): verify mode journals store-queue data and keeps the
 
 A CCN_QACR write in the interpreter pass re-pointed doSqWrite past the journal, and the pass restored the pre-block handler afterwards. Store-queue flushes now carry a hash of their 32 bytes, pass 2 applies the block's store-queue stores to the context, compare() covers sq_buffer, code-page reads are no longer optional (the generator folds no read), pass 2 restores the host rounding mode and catches an exception from the AOT block.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/sh4/aot/aot_executor.cpp | 77 +++++++++++++++++++-------------
  1 file changed, 47 insertions(+), 30 deletions(-)
 
@@ -168,5 +167,5 @@ index f5a91ab7..8dff7e54 100644
  	}
  
 -- 
-2.56.0.windows.2
+2.47.3
 

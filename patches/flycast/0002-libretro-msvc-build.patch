@@ -1,7 +1,7 @@
-From 049c304d94d77453aceb3d5c79f63564228e190a Mon Sep 17 00:00:00 2001
+From 28d399f6cd07d2c453c049d8d580ccb0e6a512fc Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 19:08:51 +0100
-Subject: [PATCH 2/2] libretro: build with MSVC (PATH_MAX, retro_strdup__,
+Subject: [PATCH] libretro: build with MSVC (PATH_MAX, retro_strdup__,
  os_DebugBreak)
 
 ---
@@ -10,7 +10,7 @@ Subject: [PATCH 2/2] libretro: build with MSVC (PATH_MAX, retro_strdup__,
  2 files changed, 10 insertions(+)
 
 diff --git a/shell/libretro/libretro.cpp b/shell/libretro/libretro.cpp
-index fe0c3dc5..33b82a00 100644
+index 2f29b91a..f93011e5 100644
 --- a/shell/libretro/libretro.cpp
 +++ b/shell/libretro/libretro.cpp
 @@ -33,6 +33,11 @@
@@ -25,7 +25,7 @@ index fe0c3dc5..33b82a00 100644
  #include <streams/file_stream.h>
  
  #include <libretro.h>
-@@ -3706,6 +3711,8 @@ void fatal_error(const char* text, ...)
+@@ -3716,6 +3721,8 @@ void fatal_error(const char* text, ...)
  	//exit(-1);
  #ifdef __SWITCH__
  	svcExitProcess();
@@ -49,5 +49,5 @@ index 87c41a8f..e934dba7 100644
  const char *retro_get_system_directory();
  
 -- 
-2.56.0.windows.2
+2.47.3
 

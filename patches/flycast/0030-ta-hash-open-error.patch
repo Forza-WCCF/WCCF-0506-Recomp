@@ -1,4 +1,4 @@
-From 5cb0909d33c296e4873a8c216394fa1edb0d444a Mon Sep 17 00:00:00 2001
+From 25ae1a384b4c579d55674a3c00dc978e4b4f25a3 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:21:18 +0100
 Subject: [PATCH] fix(pvr): log a VNBA_TA_HASH file that cannot be opened
@@ -22,5 +22,5 @@ index 1f5fff8f..c904f08f 100644
  	taHash = 14695981039346656037ull;
  	taHashBytes = taHashFrame = 0;
 -- 
-2.56.0.windows.2
+2.47.3
 

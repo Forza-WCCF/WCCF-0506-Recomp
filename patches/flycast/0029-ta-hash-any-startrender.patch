@@ -1,4 +1,4 @@
-From ffc1bfcaa8f1d8e6bbcd981120edd91d27ae15bc Mon Sep 17 00:00:00 2001
+From 913c5c8fad100373a467f904b726761cb3e2a84a Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 22:21:12 +0100
 Subject: [PATCH] fix(pvr): any STARTRENDER write ends a TA hash frame
@@ -90,5 +90,5 @@ index 1b74cea0..9c429340 100644
 +	emu.term();
 +}
 -- 
-2.56.0.windows.2
+2.47.3
 

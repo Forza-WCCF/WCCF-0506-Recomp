@@ -33,7 +33,7 @@ independent tools with documented interfaces (see "Reuse in other projects").
 | `rt-shim/` | The Flycast globals `rt-core`, `rt-pvr` and `rt-aica` share: `settings`, the Holly interrupt router, serializers. |
 | `rt/` | Rust crate `wccf-rt` and binaries `rt-boot` and `rt-replay`: NAOMI machine wiring (bus, SPG, Holly, SB, on-chip devices, maple/JVS, TA, NetDIMM/network replay, HLE BIOS), trace replay, free-run, and comparisons with a Flycast oracle trace. |
 | `host/` | `wccf-host`, a Flycast libretro oracle harness: runs a patched Flycast libretro core in an eframe/glow window, paced by wall time, with logging hooks. |
-| `patches/flycast/` | 32 `git format-patch` patches against Flycast dev `b763392e`: libretro WCCF support, the AOT executor and generator, MMIO/device/interrupt trace recording, slice digests and per-frame TA hashes. |
+| `patches/flycast/` | 33 `git format-patch` patches against Flycast dev `fca27f0a`: libretro WCCF support, the AOT executor and generator, MMIO/device/interrupt trace recording, slice digests and per-frame TA hashes. |
 | `server-log/` | Rust crate `wccf-server-log`: Shift-JIS (CP932) decoding of the server programs' log text into UTF-8 lines. |
 | `tools/naomi-gd-extract/` | Offline extractor: reads a security PIC dump and GD-ROM CHD, finds and decrypts the DIMM program image, and writes the loadable regions and layout text. |
 | `tools/ghidra/` | Ghidra scripts for NAOMI analysis: `NaomiSetup.java` (memory blocks and entry point) and `NaomiInventory.java` (register labels, function seeding, inventory TSVs). |
@@ -45,7 +45,7 @@ independent tools with documented interfaces (see "Reuse in other projects").
 - Windows 10/11 x64 with Visual Studio 2022 (or Build Tools) and the "Desktop development with
   C++" workload, CMake 3.16 or newer, and a Rust toolchain with the MSVC target (crates use edition
   2024).
-- A Flycast source checkout with submodules at dev `b763392e`
+- A Flycast source checkout with submodules at dev `fca27f0a`
   (`https://github.com/flyinghead/flycast`), with `patches/flycast/*.patch` applied in numeric
   order, for the extractor's `libchdr`, the AOT module build and the oracle/libretro builds.
 - Your own dump of the GD-ROM as a CHD (`cdv-10027.chd`) and of the security PIC
@@ -154,14 +154,14 @@ ignored by Git.
 | `tools/aot-gen` | see above | `ctest --test-dir build/aot-gen -C Release` (runs `tests/cli-tests.ps1`; synthetic fixtures) |
 | `tools/naomi-gd-extract` | see above | run on your own dump and compare `layout.txt` with `config/wccf420e/layout.yaml` |
 | `tools/ghidra` | scripted inside Ghidra | — |
-| `patches/flycast` | apply to a Flycast checkout at `b763392e`; build with `tools/build-flycast-libretro.ps1 -Src <flycast>` for the libretro core | Flycast's own tests plus the AOT/TA tests the patches add |
+| `patches/flycast` | apply to a Flycast checkout at `fca27f0a`; build with `tools/build-flycast-libretro.ps1 -Src <flycast>` for the libretro core | Flycast's own tests plus the AOT/TA tests the patches add |
 
 `rt`'s `build.rs` builds `rt-core`, `rt-pvr` and `rt-aica` in Release with CMake and links the
 static libraries, so CMake must be on `PATH` when building the Rust crate.
 
 ### Flycast oracle build
 
-Apply `patches/flycast/*.patch` in numeric order to a Flycast checkout at dev `b763392e`. Build the
+Apply `patches/flycast/*.patch` in numeric order to a Flycast checkout at dev `fca27f0a`. Build the
 libretro core with:
 
 ```powershell
@@ -273,7 +273,7 @@ GPL-2.0-or-later, as each file's SPDX line says, except the parts derived from V
   router, the serializer stand-in), derived from Flycast and GPL-2.0-only like rt-core, which links it.
   The `rt` crate links rt-pvr and rt-aica beside rt-core through it.
 - `tools/aot-gen/`: the stand-alone build of that project's AOT generator.
-- `patches/flycast/` 0005, 0007-0027, 0031 and 0032 (the `aot` patches): that project's executor and generator as
+- `patches/flycast/` 0005, 0007-0027, 0031-0033 (the `aot` patches): that project's executor and generator as
   carried on our Flycast branch, and our changes to them. 0001-0004, 0006 and 0028-0030 (TA hash) stay GPL-2.0-or-later.
 
 The full GPL-2.0 text is in `LICENSE`. Files lifted from Flycast (`*/flycast/core/...`) are kept

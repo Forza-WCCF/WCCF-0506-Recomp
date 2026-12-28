@@ -1,4 +1,4 @@
-From 705fe6572648a94d7b3830d6841bef480c251c95 Mon Sep 17 00:00:00 2001
+From 34b386d3721fcbd71dc9ec384fa24c446ad9f7a4 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 23:08:50 +0100
 Subject: [PATCH] feat(aot): trace version 3 carries the device registers at
@@ -17,10 +17,10 @@ The snapshot ends with a device block: the SB and PVR registers, CCN, INTC, DMAC
  create mode 100644 tests/src/AotTraceDevicesTest.cpp
 
 diff --git a/core/hw/pvr/spg.cpp b/core/hw/pvr/spg.cpp
-index 3a1878e7..7425f680 100755
+index cff63946..48c103e9 100755
 --- a/core/hw/pvr/spg.cpp
 +++ b/core/hw/pvr/spg.cpp
-@@ -100,6 +100,16 @@ void rescheduleSPG()
+@@ -115,6 +115,16 @@ void rescheduleSPG()
  	sh4_sched_request(vblank_schid, getNextSpgInterrupt());
  }
  
@@ -186,11 +186,11 @@ index a9e62a8b..b8d73abc 100755
  {
  	return sch_list[id].end != -1;
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index efbc1c96..be9a7ed8 100644
+index 190f83d6..caea2419 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -28,6 +28,7 @@ target_sources(${PROJECT_NAME} PRIVATE
-         src/AicaArmTest.cpp
+@@ -31,6 +31,7 @@ target_sources(${PROJECT_NAME} PRIVATE
+         src/Sh4DynarecTest.cpp
          src/Sh4InterpreterTest.cpp
          src/AotStaticTest.cpp
 +        src/AotTraceDevicesTest.cpp
@@ -258,5 +258,5 @@ index 00000000..0dfe33c5
 +	EXPECT_LT(regs[1], 1024u);
 +}
 -- 
-2.56.0.windows.2
+2.47.3
 

@@ -1,4 +1,4 @@
-From 00fe5147e999154dae843cc81cf44fb1d78651b4 Mon Sep 17 00:00:00 2001
+From ace19e8d0158f369049527ddf674041793f78fc8 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 19:48:37 +0100
 Subject: [PATCH] aot: executor and generator from Virtua Tennis Recompiled
@@ -15,7 +15,6 @@ branch hints, the module is wccf_game.dll, aot_game_set_info() for offline gener
 aot_static_generate() returns its counts, and the stats print the program's own
 interpreted blocks.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/emulator.cpp                  |  13 +-
  core/hw/sh4/CMakeLists.txt         |  20 +
  core/hw/sh4/aot/aot_dll_api.h      |  51 +++
@@ -52,10 +51,10 @@ SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GN
  create mode 100644 core/hw/sh4/dyna/aot_emit.cpp
 
 diff --git a/core/emulator.cpp b/core/emulator.cpp
-index 85f564e7..602d705b 100644
+index 0f01886d..326c10d2 100644
 --- a/core/emulator.cpp
 +++ b/core/emulator.cpp
-@@ -576,7 +576,15 @@ void Emulator::init(int platform)
+@@ -573,7 +573,15 @@ void Emulator::init(int platform)
  	else
  #endif
  		INFO_LOG(INTERPRETER, "Using Interpreter");
@@ -72,7 +71,7 @@ index 85f564e7..602d705b 100644
  	interpreter->Init();
  	state = Init;
  }
-@@ -584,7 +592,8 @@ void Emulator::init(int platform)
+@@ -581,7 +589,8 @@ void Emulator::init(int platform)
  Sh4Executor *Emulator::getSh4Executor()
  {
  #if FEAT_SHREC != DYNAREC_NONE
@@ -1989,10 +1988,10 @@ index 00000000..08bd0ac3
 +	fflush(dumpFile);
 +}
 diff --git a/core/hw/sh4/dyna/blockmanager.cpp b/core/hw/sh4/dyna/blockmanager.cpp
-index e297dc56..0e8415b2 100644
+index 7d332de9..1907e2a5 100644
 --- a/core/hw/sh4/dyna/blockmanager.cpp
 +++ b/core/hw/sh4/dyna/blockmanager.cpp
-@@ -516,9 +516,13 @@ void RuntimeBlockInfo::SetProtectedFlags()
+@@ -522,9 +522,13 @@ void RuntimeBlockInfo::SetProtectedFlags()
  	}
  }
  
@@ -2007,7 +2006,7 @@ index e297dc56..0e8415b2 100644
  		return;
  
 diff --git a/core/hw/sh4/dyna/driver.cpp b/core/hw/sh4/dyna/driver.cpp
-index ece8970d..d85b2c34 100644
+index f949d3ba..485e51c6 100644
 --- a/core/hw/sh4/dyna/driver.cpp
 +++ b/core/hw/sh4/dyna/driver.cpp
 @@ -99,6 +99,8 @@ void Sh4Recompiler::Run()
@@ -2112,5 +2111,5 @@ index 1b2dddb1..1206143e 100644
  	Sh4Cycles sh4cycles{CPU_RATIO};
  	// SH4 underclock factor when using the interpreter so that it's somewhat usable
 -- 
-2.56.0.windows.2
+2.47.3
 

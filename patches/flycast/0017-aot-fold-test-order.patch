@@ -1,11 +1,10 @@
-From eb8675379b7a47dfedfb272bfc0621ca3f09ba1e Mon Sep 17 00:00:00 2001
+From 557f2f60b7f139434edfb88f5be376a53662c79b Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 02:24:07 +0100
 Subject: [PATCH] test(aot): run the float-fold test before the executor tests
 
 aot_dump_enabled() caches its first answer and the executor tests ask it first; the test now sets VNBA_AOT_DUMP, not VNBA_AOT, so the executor choice of later tests stays unchanged.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  tests/src/AotStaticTest.cpp | 44 +++++++++++++++++++------------------
  1 file changed, 23 insertions(+), 21 deletions(-)
 
@@ -69,5 +68,5 @@ index d4a572ce..d066a5cf 100644
 -	emu.term();
 -}
 -- 
-2.56.0.windows.2
+2.47.3
 

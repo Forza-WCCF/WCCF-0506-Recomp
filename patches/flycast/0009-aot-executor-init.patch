@@ -1,4 +1,4 @@
-From 1e4b9836010421793bca9e7d752ba82815ad42fd Mon Sep 17 00:00:00 2001
+From 314acd9a6f2881cd61535c50ee8b7edc99e61f3a Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 00:49:06 +0100
 Subject: [PATCH] aot: set up page tracking and the RAM view when the executor
@@ -10,7 +10,6 @@ aot_ram null in the core and the game module. The first precompiled block found 
 pageLocked's null storage in lockPages() (a null access about 27 s in, as the game program
 starts). Init() now calls resetAotState(); the test fails on the old code.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/sh4/aot/aot_executor.cpp |  3 +++
  tests/src/AotStaticTest.cpp      | 22 ++++++++++++++++++++++
  2 files changed, 25 insertions(+)
@@ -67,5 +66,5 @@ index cb4ae7cf..ba6ab93d 100644
 +	emu.term();
 +}
 -- 
-2.56.0.windows.2
+2.47.3
 

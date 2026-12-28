@@ -1,0 +1,65 @@
+From 2e9c624d397cabcd63b266cc83dbcd740c5dd297 Mon Sep 17 00:00:00 2001
+From: peakxl <22212040+peakxl@users.noreply.github.com>
+Date: Mon, 28 Dec 2026 19:21:48 +0100
+Subject: [PATCH] test(aot): run the float-fold check in its own process
+
+Upstream's Sh4DynarecTest now runs first and caches aot_dump_enabled() as false. The check no longer depends on test order.
+---
+ tests/src/AotStaticTest.cpp | 23 +++++++++++++++++------
+ 1 file changed, 17 insertions(+), 6 deletions(-)
+
+diff --git a/tests/src/AotStaticTest.cpp b/tests/src/AotStaticTest.cpp
+index dca1a482..dc9c363a 100644
+--- a/tests/src/AotStaticTest.cpp
++++ b/tests/src/AotStaticTest.cpp
+@@ -19,6 +19,7 @@
+ #include <cstdio>
+ #include <cstdlib>
+ #include <filesystem>
++#include <locale>
+ #include <set>
+ #include <string>
+ #include <vector>
+@@ -97,23 +98,33 @@ bool aot_dump_enabled();
+ 
+ // AOT blocks run under the guest's FPSCR.RM/DN, which the block key ignores: the generator must not fold a float
+ // op on constants in its own host mode. fldi1 fr0; fldi1 fr1; fadd fr1,fr0; rts; nop keeps its fadd.
+-// aot_dump_enabled() caches its first answer: this test runs before the executor tests in this file.
+-TEST(AotGeneratorTest, FloatOpsOnConstantsAreNotFolded)
++// aot_dump_enabled() caches its first answer, so the check runs in its own process whatever tests ran before.
++[[noreturn]] static void checkFloatOpsNotFolded()
+ {
+ 	const std::string dump = (std::filesystem::temp_directory_path() / "wccf-aot-fold-test.cpp").string();
+ 	setEnv("VNBA_AOT_DUMP", dump.c_str());	// nothing is written: only the dynarec driver dumps
+ 	emu.init(DC_PLATFORM_NAOMI);
+-	ASSERT_TRUE(aot_dump_enabled()) << "an earlier test asked aot_dump_enabled() without VNBA_AOT_DUMP";
++	if (!aot_dump_enabled())
++		std::_Exit(2);
+ 	const u16 code[] = { 0xF09D, 0xF19D, 0xF010, 0x000B, 0x0009 };
+ 	memcpy(&mem_b[BASE & RAM_MASK], code, sizeof(code));
+ 	RuntimeBlockInfo blk;
+ 	fpscr_t fpu{};
+-	ASSERT_TRUE(blk.Setup(BASE, fpu));
++	if (!blk.Setup(BASE, fpu))
++		std::_Exit(3);
+ 	bool fadd = false;
+ 	for (const shil_opcode& op : blk.oplist)
+ 		fadd |= op.op == shop_fadd;
+-	EXPECT_TRUE(fadd);
+-	emu.term();
++	std::_Exit(fadd ? 0 : 1);
++}
++
++TEST(AotGeneratorTest, FloatOpsOnConstantsAreNotFolded)
++{
++	GTEST_FLAG_SET(death_test_style, "threadsafe");
++	// an earlier test may leave a locale that groups digits, which breaks the ids gtest hands to the child process
++	const std::locale previous = std::locale::global(std::locale::classic());
++	EXPECT_EXIT(checkFloatOpsNotFolded(), testing::ExitedWithCode(0), "");
++	std::locale::global(previous);
+ }
+ 
+ // WCCF_AOT_IMAGE=<program image loaded at WCCF_AOT_BASE (default 0c020000)>, WCCF_AOT_ENTRY (default base + 0x1000),
+-- 
+2.47.3
+

@@ -1,4 +1,4 @@
-From e63e376cc7e18790e1e79bd97fc61d513fec6177 Mon Sep 17 00:00:00 2001
+From 716076ba1c3b9ee780d35b2eea950906509ed5e2 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 01:39:20 +0100
 Subject: [PATCH] aot: match precompiled blocks on PR and SZ, not the rounding
@@ -6,7 +6,6 @@ Subject: [PATCH] aot: match precompiled blocks on PR and SZ, not the rounding
 
 The program clears FPSCR.RM after boot (sts fpscr; and #-4; lds fpscr) and the generator emits RM=1 blocks, so every lookup missed from then on and the whole game ran on the interpreter. RM changes no generated code: cvt_i2f_n and cvt_i2f_z have the same body and round in the host mode that lds fpscr sets.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/sh4/aot/aot_executor.cpp |  4 ++--
  core/hw/sh4/aot/aot_runtime.h    |  4 ++++
  tests/src/AotStaticTest.cpp      | 12 ++++++++++++
@@ -70,5 +69,5 @@ index ba6ab93d..3d7a3ec0 100644
 +	EXPECT_FALSE(aot_fpu_compatible(0x100001, 0x00000001));
 +}
 -- 
-2.56.0.windows.2
+2.47.3
 

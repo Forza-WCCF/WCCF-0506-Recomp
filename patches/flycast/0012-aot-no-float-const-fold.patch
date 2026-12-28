@@ -1,4 +1,4 @@
-From 7d755b4ac84c1b30238866d82d6236edee930464 Mon Sep 17 00:00:00 2001
+From c3268f09f66456af9e0e506a9c48a5947bb9bd2c Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 02:19:32 +0100
 Subject: [PATCH] fix(aot): do not fold float ops on constants when generating
@@ -6,7 +6,6 @@ Subject: [PATCH] fix(aot): do not fold float ops on constants when generating
 
 AOT blocks match on PR and SZ only and run under the guest's FPSCR.RM/DN through the host MXCSR; a float op folded at generation time used the generator's host mode instead. No constants go into float ops that round or flush denormals while aot_dump_enabled(); the backends see registers as usual. Test AotGeneratorTest.FloatOpsOnConstantsAreNotFolded.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/sh4/dyna/ssa.cpp    | 18 ++++++++++++++++++
  tests/src/AotStaticTest.cpp | 23 +++++++++++++++++++++++
  2 files changed, 41 insertions(+)
@@ -85,5 +84,5 @@ index 3d7a3ec0..d4a572ce 100644
 +	emu.term();
 +}
 -- 
-2.56.0.windows.2
+2.47.3
 

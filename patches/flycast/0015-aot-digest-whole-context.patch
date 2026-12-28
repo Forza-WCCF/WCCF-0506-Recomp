@@ -1,4 +1,4 @@
-From 6e59ccadcac76c4efab05db55d153d2fd8c6e03a Mon Sep 17 00:00:00 2001
+From 3fe1ba94ddcd99d618a93f435a8f0b0f38951d55 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 02:19:42 +0100
 Subject: [PATCH] fix(aot): slice digest over the whole CPU context, trace
@@ -6,7 +6,6 @@ Subject: [PATCH] fix(aot): slice digest over the whole CPU context, trace
 
 The digest folded r0-r15, pc, cycles, scheduler, sr and pr only: FPU, banked, MAC and system registers and the store queues could differ unseen. It now folds every Sh4Context word before pc plus pc, cycles, scheduler, sr and fpscr. Traces are version 2; rt-core repeats the fold for them.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/sh4/aot/aot_trace.cpp           |  2 +-
  core/hw/sh4/interpr/sh4_interpreter.cpp | 12 ++++++++----
  2 files changed, 9 insertions(+), 5 deletions(-)
@@ -56,5 +55,5 @@ index 1033a2dc..3245324c 100644
  		sliceDigest = (sliceDigest ^ v) * 16777619u;
  	if (sliceDigestFile != nullptr && (sliceCount & 4095) == 4095)
 -- 
-2.56.0.windows.2
+2.47.3
 

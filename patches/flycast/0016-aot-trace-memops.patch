@@ -1,4 +1,4 @@
-From 60d803d78955edfcebf42470b283e993f345d1c5 Mon Sep 17 00:00:00 2001
+From 42184b29c96443a30895dd57bd0c910650f1ccad Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 02:19:42 +0100
 Subject: [PATCH] fix(aot): write the interpreter's memory-op count in the
@@ -6,7 +6,6 @@ Subject: [PATCH] fix(aot): write the interpreter's memory-op count in the
 
 Sh4Cycles::memOps is cleared only at CPU reset and changes the cycle charge of memory ops; rt-core starts its count from the header word that was 0 (rt-core RT_MEMOPS for older traces).
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/sh4/aot/aot_trace.cpp | 3 ++-
  core/hw/sh4/sh4_cycles.h      | 1 +
  core/hw/sh4/sh4_interpreter.h | 1 +
@@ -58,5 +57,5 @@ index 1206143e..20126107 100644
  	static Sh4Interpreter *Instance;
  
 -- 
-2.56.0.windows.2
+2.47.3
 

@@ -1,4 +1,4 @@
-From ffa457bb7f9b3eec98cc4f4df69f5fc358ef19fb Mon Sep 17 00:00:00 2001
+From 1c3eabf721f8b1b5766d5e66b2caad9fbbd9a506 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 21:08:23 +0100
 Subject: [PATCH] libretro: ignore a card insert while a card is inserted
@@ -8,10 +8,10 @@ Subject: [PATCH] libretro: ignore a card insert while a card is inserted
  1 file changed, 7 insertions(+)
 
 diff --git a/core/hw/naomi/card_reader.cpp b/core/hw/naomi/card_reader.cpp
-index 08af6e1c..8fd079dc 100644
+index 1a0a18ff..d4fe3bfe 100644
 --- a/core/hw/naomi/card_reader.cpp
 +++ b/core/hw/naomi/card_reader.cpp
-@@ -38,6 +38,13 @@ public:
+@@ -39,6 +39,13 @@ public:
  
  	void insertCard()
  	{
@@ -26,5 +26,5 @@ index 08af6e1c..8fd079dc 100644
  		if (cardInserted)
  			INFO_LOG(NAOMI, "Card inserted");
 -- 
-2.56.0.windows.2
+2.47.3
 

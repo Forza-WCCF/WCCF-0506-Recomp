@@ -1,4 +1,4 @@
-From d84ad045d42a4416a9ccfaedb0755969cdcd6b9f Mon Sep 17 00:00:00 2001
+From 79ce10a637c4d47a88cbd93817b8a47ccadf59f3 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 21:10:20 +0100
 Subject: [PATCH] aot: MMIO and interrupt trace for replay outside Flycast
@@ -7,7 +7,6 @@ VNBA_TRACE=<file> writes a snapshot (Sh4Context, RAM, boot ROM) at a slice end, 
 
 A slice-end tick that changes the cycle counter adds a 'C' effect: the frontend's vblank Stop() zeroes it inside the tick (threaded rendering off, vblank pacing on), so the next slice runs one block. Folded from wccf/trace d94e5460.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/maple/maple_if.cpp              |   2 +
  core/hw/sh4/CMakeLists.txt              |   1 +
  core/hw/sh4/aot/aot_module.cpp          |  12 +
@@ -541,5 +540,5 @@ index 18133c29..ff2fd1eb 100644
 +	aot_trace_wrap_sq();
  }
 -- 
-2.56.0.windows.2
+2.47.3
 

@@ -15,7 +15,7 @@ hashes (`rt_pvr_stream_hash`, `rt_pvr_context_hash`) for comparison with Flycast
 ## Lifted files
 
 Copied byte-identical from Flycast (https://github.com/flyinghead/flycast) at branch `wccf/aot`,
-commit `b0589bda` (dev `b763392e` plus `patches/flycast`), keeping Flycast's directory layout:
+commit `b0589bda` (dev `b763392e` plus `patches/flycast` as of `1d47a261`), keeping Flycast's directory layout:
 `core/build.h`, `core/hw/pvr/ta.h`, `ta_const_df.h`, `ta.cpp`, `ta_vtx.cpp`, `ta_ctx.cpp`,
 `ta_util.cpp`, `ta_ctx.h`, `ta_structs.h` and `pvr_regs.h`. Files with a license header keep it;
 the others fall under Flycast's GPL-2.0-or-later (`LICENSE` at the repository root).

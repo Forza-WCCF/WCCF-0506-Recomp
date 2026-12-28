@@ -1,7 +1,7 @@
 # Lifted Flycast files
 
 Copied unchanged from Flycast (https://github.com/flyinghead/flycast) at branch `wccf/aot`,
-commit `b0589bda` (dev `b763392e` plus `patches/flycast`), keeping Flycast's
+commit `b0589bda` (dev `b763392e` plus `patches/flycast` as of `1d47a261`), keeping Flycast's
 directory layout so their includes resolve. Files with a
 header keep it; the others fall under Flycast's GPL-2.0-or-later (repo LICENSE).
 

@@ -1,4 +1,4 @@
-From c4f605414d579e616900b2c4e3cb7272179a4b6a Mon Sep 17 00:00:00 2001
+From 60476701d6819f4503fcccad26ab46c0dd91dd60 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 02:19:32 +0100
 Subject: [PATCH] fix(aot): trace the DIMM-board mailbox and aborted-DMA RAM
@@ -6,7 +6,6 @@ Subject: [PATCH] fix(aot): trace the DIMM-board mailbox and aborted-DMA RAM
 
 NetDimm and GDCartridge write the 0c01fc00-0c01fd3f mailbox with addrspace writes at startup and on test requests, and an aborted GD DMA zero-fills RAM the same way; none went through aot_trace_ram, so the replay kept stale RAM there. Each now records an M event.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/naomi/gdcartridge.cpp | 4 ++++
  core/hw/naomi/naomi.cpp       | 2 ++
  core/hw/naomi/netdimm.cpp     | 4 ++++
@@ -105,5 +104,5 @@ index e0f40ac8..e58909f3 100644
  void aot_trace_slice(u64 slice, u32 digest);	// UpdateSystem_INTC entry, before the digest step
  size_t aot_trace_tick_begin(u64 slice);	// around the scheduler tick of a slice end
 -- 
-2.56.0.windows.2
+2.47.3
 

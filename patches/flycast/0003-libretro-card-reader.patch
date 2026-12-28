@@ -1,4 +1,4 @@
-From da793de21b25f9a2f32a9afaa2f8ad2eb3e32529 Mon Sep 17 00:00:00 2001
+From 507105692c4f8cb0c4621f1886704a758e809a58 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 20:34:18 +0100
 Subject: [PATCH] libretro: card sensor on NAOMI_UP_KEY, keep P2 UP for the
@@ -10,10 +10,10 @@ Subject: [PATCH] libretro: card sensor on NAOMI_UP_KEY, keep P2 UP for the
  2 files changed, 21 insertions(+), 5 deletions(-)
 
 diff --git a/core/hw/naomi/card_reader.cpp b/core/hw/naomi/card_reader.cpp
-index ec493d95..08af6e1c 100644
+index b5b663db..1a0a18ff 100644
 --- a/core/hw/naomi/card_reader.cpp
 +++ b/core/hw/naomi/card_reader.cpp
-@@ -654,6 +654,13 @@ static std::unique_ptr<CardReaderWriter> cardReader;
+@@ -655,6 +655,13 @@ static std::unique_ptr<CardReaderWriter> cardReader;
  
  #define HWLOG(...) DEBUG_LOG(NAOMI, __VA_ARGS__)
  
@@ -27,7 +27,7 @@ index ec493d95..08af6e1c 100644
  // WCCF, Dragon Treasure IC card reader/writer (Saxa HW210), hooked to the SH4 SCIF port
  class SaxaHW210 : public CardReaderWriter, public SerialPort::Pipe
  {
-@@ -663,7 +670,7 @@ public:
+@@ -664,7 +671,7 @@ public:
  	}
  	~SaxaHW210() override {
  		SCIFSerialPort::Instance().setPipe(nullptr);
@@ -36,7 +36,7 @@ index ec493d95..08af6e1c 100644
  	}
  
  	void write(u8 b) override
-@@ -882,7 +889,7 @@ public:
+@@ -883,7 +890,7 @@ public:
  		cardExpired = false;
  		memset(cardData[0], 0, CARD_SZ);
  		memset(cardData[1], 0, CARD_SZ);
@@ -45,7 +45,7 @@ index ec493d95..08af6e1c 100644
  	}
  
  protected:
-@@ -902,7 +909,7 @@ protected:
+@@ -914,7 +921,7 @@ protected:
  				initCard(1);
  			}
  		}
@@ -55,10 +55,10 @@ index ec493d95..08af6e1c 100644
  	}
  
 diff --git a/shell/libretro/libretro.cpp b/shell/libretro/libretro.cpp
-index 33b82a00..d7948b40 100644
+index f93011e5..1e57f22a 100644
 --- a/shell/libretro/libretro.cpp
 +++ b/shell/libretro/libretro.cpp
-@@ -3036,11 +3036,20 @@ static void UpdateInputStateNaomi(u32 port)
+@@ -3046,11 +3046,20 @@ static void UpdateInputStateNaomi(u32 port)
  							|| allow_service_buttons)
  						setDeviceButtonStateFromBitmap(ret, port, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_R3);
  					break;
@@ -82,5 +82,5 @@ index 33b82a00..d7948b40 100644
  					else
  						setDeviceButtonStateFromBitmap(ret, port, RETRO_DEVICE_JOYPAD, RETRO_DEVICE_ID_JOYPAD_L);
 -- 
-2.56.0.windows.2
+2.47.3
 

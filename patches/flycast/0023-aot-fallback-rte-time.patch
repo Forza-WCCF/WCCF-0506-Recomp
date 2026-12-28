@@ -1,4 +1,4 @@
-From a09b17ec6c28860df5c2ed7a979b078c7df15181 Mon Sep 17 00:00:00 2001
+From abd05527151264998a8d1a414950c18bf48a3de1 Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 12:17:05 +0100
 Subject: [PATCH] fix(aot): a fallback rte takes its interrupt at the block
@@ -116,5 +116,5 @@ index 0a82d019..8a29634e 100644
 +	emu.term();
 +}
 -- 
-2.56.0.windows.2
+2.47.3
 

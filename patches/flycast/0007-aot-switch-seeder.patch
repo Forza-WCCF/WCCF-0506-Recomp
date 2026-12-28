@@ -1,4 +1,4 @@
-From eae7ac761808a0391b8c46b34eec04c4dd0f6a33 Mon Sep 17 00:00:00 2001
+From 1c77a9168b2289fa98f10e1ab3327ff8a29acb7f Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 19:48:48 +0100
 Subject: [PATCH] aot: switch-table seeder and a generator test on a program
@@ -15,7 +15,6 @@ AotSwitchTest covers the idioms on hand-made code. AotStaticTest.GameImage runs 
 seeder and the whole generator on a program image named by WCCF_AOT_IMAGE (skipped
 otherwise) and checks every case target is a block start.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/sh4/CMakeLists.txt     |   1 +
  core/hw/sh4/aot/aot_switch.cpp | 226 +++++++++++++++++++++++++++++++++
  core/hw/sh4/aot/aot_switch.h   |  26 ++++
@@ -303,12 +302,12 @@ index 00000000..699e0089
 +// Writes one "<target> switch <site> case <n>" line per case (the generator's seed file format).
 +bool aot_switch_write_seeds(const char *path, const std::vector<AotSwitchTable>& tables);
 diff --git a/tests/CMakeLists.txt b/tests/CMakeLists.txt
-index b422f1b3..c1040a5a 100644
+index 833600b2..c0e3e9aa 100644
 --- a/tests/CMakeLists.txt
 +++ b/tests/CMakeLists.txt
-@@ -27,6 +27,7 @@ target_sources(${PROJECT_NAME} PRIVATE
-         src/serialize_test.cpp
+@@ -30,6 +30,7 @@ target_sources(${PROJECT_NAME} PRIVATE
          src/AicaArmTest.cpp
+         src/Sh4DynarecTest.cpp
          src/Sh4InterpreterTest.cpp
 +        src/AotStaticTest.cpp
          src/SorterTest.cpp
@@ -506,5 +505,5 @@ index 00000000..cb4ae7cf
 +	emu.term();
 +}
 -- 
-2.56.0.windows.2
+2.47.3
 

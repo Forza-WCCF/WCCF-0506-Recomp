@@ -1,11 +1,10 @@
-From 46bfdc51190b138413ce1e51f76aac53d71894f6 Mon Sep 17 00:00:00 2001
+From 812366af218b486aae9a541d48c47f1fa9dc36ae Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Wed, 9 Dec 2026 09:45:19 +0100
 Subject: [PATCH] fix(aot): verify mode keeps journaling after an MMUCR write
 
 mmu::setState replaces the memory handlers; a recorded write now re-captures them as it does the store-queue handler, and every verified block takes the current handlers as the real ones.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/sh4/aot/aot_executor.cpp | 17 ++++++++++++-----
  1 file changed, 12 insertions(+), 5 deletions(-)
 
@@ -47,5 +46,5 @@ index 8dff7e54..514838e7 100644
  		memcpy(&snap, ctx, sizeof(Sh4Context));
  		realSqWrite = ctx->doSqWrite;
 -- 
-2.56.0.windows.2
+2.47.3
 

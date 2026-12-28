@@ -1,4 +1,4 @@
-From b0589bdadf5f8308fade52d4fd7f3822cc54e4a2 Mon Sep 17 00:00:00 2001
+From 8e2cb84294220ec14b0166afbe5e49b4509fc71e Mon Sep 17 00:00:00 2001
 From: peakxl <22212040+peakxl@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 19:48:48 +0100
 Subject: [PATCH] aot: slice digest and fixed RTC for JIT vs AOT comparison
@@ -6,7 +6,6 @@ Subject: [PATCH] aot: slice digest and fixed RTC for JIT vs AOT comparison
 
 VNBA_SLICE_DIGEST=<file> writes a running hash of the SH-4 state per timeslice and a RAM hash every 4096 slices (from Virtua Tennis Recompiled); VNBA_FIXED_RTC pins the RTC like netplay does, so two runs can be compared line by line.
 ---
-SPDX-License-Identifier: GPL-2.0-only (derived from Virtua Tennis Recompiled, GNU GPL v2)
  core/hw/aica/aica_if.cpp                |  4 +--
  core/hw/sh4/interpr/sh4_interpreter.cpp | 36 +++++++++++++++++++++++++
  2 files changed, 38 insertions(+), 2 deletions(-)
@@ -77,5 +76,5 @@ index 768732d6..b5c435fe 100644
  	if (Sh4cntx.sh4_sched_next < 0)
  		sh4_sched_tick(SH4_TIMESLICE);
 -- 
-2.56.0.windows.2
+2.47.3
 
